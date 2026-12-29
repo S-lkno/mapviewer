@@ -1,0 +1,8 @@
+# build output
+/build/
+/dist/
+*.o
+*.res
+*.exe
+*.log
+autosave.gpx
