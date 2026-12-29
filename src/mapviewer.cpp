@@ -151,6 +151,12 @@ int g_ctxX = 0, g_ctxY = 0;
 bool g_measureMode = false;
 bool g_areaMode = false;
 bool g_lastMeasureArea = false;
+bool g_stitchSelectMode = false;
+bool g_stitchDragging = false;
+bool g_stitchSelValid = false;
+int g_stitchX0 = 0, g_stitchY0 = 0, g_stitchX1 = 0, g_stitchY1 = 0;
+int g_stitchSelZ = 0;
+double g_stitchWx0 = 0, g_stitchWy0 = 0, g_stitchWx1 = 0, g_stitchWy1 = 0;
 int g_measureUnit = 0; // 0 公制自动, 1 公里, 2 海里
 int g_dragNodeIdx = -1;
 vector<pair<double,double>> g_measurePts;
@@ -1618,6 +1624,40 @@ void DrawTextOverlays(HDC hdc, int mapTop, int mapH, bool includeStatus) {
                 SelectObject(hdc, old2);
             }
         }
+        // 框选拼接的选区预览
+        if (includeStatus && g_stitchSelectMode && g_stitchDragging) {
+            int mapH = g_clientH - TOOLBAR_H - STATUS_H;
+            double wxA = g_camX + (g_stitchX0 - g_clientW / 2.0) / g_scale;
+            double wyA = g_camY + (g_stitchY0 - mapH / 2.0) / g_scale;
+            double wxB = g_camX + (g_stitchX1 - g_clientW / 2.0) / g_scale;
+            double wyB = g_camY + (g_stitchY1 - mapH / 2.0) / g_scale;
+            int64_t n = (int64_t)1 << z;
+            int tx0 = (int)floor(min(wxA, wxB)), tx1 = (int)floor(max(wxA, wxB));
+            int ty0 = (int)floor(min(wyA, wyB)), ty1 = (int)floor(max(wyA, wyB));
+            if (tx0 < 0) tx0 = 0;
+            if (ty0 < 0) ty0 = 0;
+            if (tx1 >= n) tx1 = (int)n - 1;
+            if (ty1 >= n) ty1 = (int)n - 1;
+            if (tx0 <= tx1 && ty0 <= ty1) {
+                int l = (int)lround((tx0 - camX) * scale + W / 2.0);
+                int r = (int)lround((tx1 + 1 - camX) * scale + W / 2.0);
+                int t = (int)lround((ty0 - camY) * scale + H / 2.0 + mapTop);
+                int b = (int)lround((ty1 + 1 - camY) * scale + H / 2.0 + mapTop);
+                HPEN sp = CreatePen(PS_SOLID, 2, RGB(46, 160, 67));
+                HGDIOBJ op = SelectObject(hdc, sp);
+                HGDIOBJ ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                Rectangle(hdc, l, t, r, b);
+                SelectObject(hdc, ob);
+                SelectObject(hdc, op);
+                DeleteObject(sp);
+                wchar_t lbuf[128];
+                swprintf(lbuf, 128, L"拼接选区  %d×%d 块 (Z=%d)", tx1 - tx0 + 1, ty1 - ty0 + 1, z);
+                HFONT bf = g_boldFont ? g_boldFont : hFont;
+                HGDIOBJ old2 = SelectObject(hdc, bf);
+                DrawLabelBoxGdi(hdc, l + 8, t + 34, lbuf, RGB(46, 160, 67), mapTop, mapTop + H, W);
+                SelectObject(hdc, old2);
+            }
+        }
         // 比例尺
         if (g_scale > 0 && H > 80) {
             double lon0 = 0, lat0 = 0;
@@ -1677,7 +1717,9 @@ void DrawTextOverlays(HDC hdc, int mapTop, int mapH, bool includeStatus) {
 
         wstring measureText;
         bool hasResult = false;
-        if (g_lastMeasureArea && (!g_measurePts.empty() || g_areaMode)) {
+        if (g_stitchSelectMode) {
+            measureText = L"框选拼接：按住左键拖拽选择区块 · 右键/Esc 取消";
+        } else if (g_lastMeasureArea && (!g_measurePts.empty() || g_areaMode)) {
             if (g_measurePts.size() >= 3) {
                 hasResult = true;
                 wchar_t mb[256];
@@ -2029,7 +2071,7 @@ bool ShowStitchDialog(HWND parent, StitchDlgData& data) {
     putWord(8);
     putWord(0); putWord(0); putWord(360); putWord(280);
     putWord(0); putWord(0);
-    putWStr(L"选择性拼接 PNG");
+    putWStr(L"拼接选项");
     auto addItem = [&](DWORD style, DWORD exStyle, short x, short y, short cx, short cy, WORD id, const wchar_t* cls, const wchar_t* title) {
         align4();
         putDword(style); putDword(exStyle);
@@ -2354,46 +2396,79 @@ void ExportPng(HWND hwnd) {
 }
 
 // ================= 选择性拼接整图 PNG =================
+void FinishStitchSelection(HWND hwnd);
+
+void StartStitchSelection(HWND hwnd) {
+    if (g_curZ < 0) {
+        MessageBoxW(hwnd, L"请先加载瓦片地图", L"提示", MB_OK);
+        return;
+    }
+    g_stitchSelectMode = true;
+    g_stitchDragging = false;
+    g_stitchSelValid = false;
+    SetCursor(LoadCursor(NULL, IDC_CROSS));
+    g_needRender = true;
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
 void ExportStitchPng(HWND hwnd) {
+    if (!g_stitchSelValid) {
+        StartStitchSelection(hwnd);
+        return;
+    }
     vector<int> levels = AvailableLevels();
     if (levels.empty()) {
         MessageBoxW(hwnd, L"请先加载瓦片图层", L"提示", MB_OK);
         return;
     }
+    int selZ = g_stitchSelZ;
+    double swx0 = g_stitchWx0, swy0 = g_stitchWy0, swx1 = g_stitchWx1, swy1 = g_stitchWy1;
     StitchDlgData dd;
     dd.levels = levels;
     dd.levelIdx = 0;
-    auto it = std::find(levels.begin(), levels.end(), g_curZ);
+    auto it = std::find(levels.begin(), levels.end(), selZ);
     if (it != levels.end()) dd.levelIdx = (int)(it - levels.begin());
     for (int i = 0; i < (int)g_layers.size(); i++) {
         dd.layerIndices.push_back(i);
         dd.layerNames.push_back(g_layers[i].name);
         dd.layerSel.push_back(g_layers[i].visible);
     }
-    if (!ShowStitchDialog(hwnd, dd)) return;
+    if (!ShowStitchDialog(hwnd, dd)) {
+        g_stitchSelValid = false;
+        g_needRender = true;
+        InvalidateRect(hwnd, NULL, FALSE);
+        return;
+    }
+    g_stitchSelValid = false;
+    g_needRender = true;
+    InvalidateRect(hwnd, NULL, FALSE);
+
     int z = dd.levels[dd.levelIdx];
-    int minX = INT_MAX, maxX = INT_MIN, minY = INT_MAX, maxY = INT_MIN;
     int64_t n = (int64_t)1 << z;
-    bool any = false;
+    double f = ldexp(1.0, z - selZ);
+    int minX = (int)floor(swx0 * f);
+    int maxX = (int)ceil(swx1 * f) - 1;
+    int minY = (int)floor(swy0 * f);
+    int maxY = (int)ceil(swy1 * f) - 1;
+    if (minX < 0) minX = 0;
+    if (minY < 0) minY = 0;
+    if (maxX >= n) maxX = (int)n - 1;
+    if (maxY >= n) maxY = (int)n - 1;
+    if (minX > maxX || minY > maxY) {
+        MessageBoxW(hwnd, L"选区无效", L"提示", MB_OK);
+        return;
+    }
+    bool anyLayerHasLevel = false;
     wstring firstTile;
     for (size_t k = 0; k < dd.layerIndices.size(); k++) {
         if (!dd.layerSel[k]) continue;
         MapLayer& lay = g_layers[dd.layerIndices[k]];
         auto lit = lay.levels.find(z);
         if (lit == lay.levels.end()) continue;
-        TileLevel& L = lit->second;
-        int lminY = g_tms ? (int)(n - 1 - L.origMaxY) : L.origMinY;
-        int lmaxY = g_tms ? (int)(n - 1 - L.origMinY) : L.origMaxY;
-        if (!any) {
-            minX = L.minX; maxX = L.maxX; minY = lminY; maxY = lmaxY;
-            any = true;
-        } else {
-            minX = min(minX, L.minX); maxX = max(maxX, L.maxX);
-            minY = min(minY, lminY); maxY = max(maxY, lmaxY);
-        }
-        if (firstTile.empty() && !L.tiles.empty()) firstTile = L.tiles.begin()->second;
+        anyLayerHasLevel = true;
+        if (firstTile.empty() && !lit->second.tiles.empty()) firstTile = lit->second.tiles.begin()->second;
     }
-    if (!any) {
+    if (!anyLayerHasLevel) {
         MessageBoxW(hwnd, L"所选图层在该级别没有瓦片", L"提示", MB_OK);
         return;
     }
@@ -2494,6 +2569,32 @@ void ExportStitchPng(HWND hwnd) {
         MessageBoxW(hwnd, L"拼接导出成功", L"提示", MB_OK);
     else
         MessageBoxW(hwnd, L"拼接导出失败", L"提示", MB_OK | MB_ICONERROR);
+}
+
+void FinishStitchSelection(HWND hwnd) {
+    if (g_curZ < 0) return;
+    int mapH = g_clientH - TOOLBAR_H - STATUS_H;
+    double wxA = g_camX + (g_stitchX0 - g_clientW / 2.0) / g_scale;
+    double wyA = g_camY + (g_stitchY0 - mapH / 2.0) / g_scale;
+    double wxB = g_camX + (g_stitchX1 - g_clientW / 2.0) / g_scale;
+    double wyB = g_camY + (g_stitchY1 - mapH / 2.0) / g_scale;
+    int64_t n = (int64_t)1 << g_curZ;
+    int tx0 = (int)floor(min(wxA, wxB)), tx1 = (int)floor(max(wxA, wxB));
+    int ty0 = (int)floor(min(wyA, wyB)), ty1 = (int)floor(max(wyA, wyB));
+    if (tx0 < 0) tx0 = 0;
+    if (ty0 < 0) ty0 = 0;
+    if (tx1 >= n) tx1 = (int)n - 1;
+    if (ty1 >= n) ty1 = (int)n - 1;
+    g_stitchDragging = false;
+    if (tx0 > tx1 || ty0 > ty1) return;
+    g_stitchSelZ = g_curZ;
+    g_stitchWx0 = tx0;
+    g_stitchWx1 = tx1 + 1;
+    g_stitchWy0 = ty0;
+    g_stitchWy1 = ty1 + 1;
+    g_stitchSelValid = true;
+    g_stitchSelectMode = false;
+    ExportStitchPng(hwnd);
 }
 
 // ================= 命中检测 =================
@@ -2828,7 +2929,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         AppendMenuW(hFile, MF_STRING, ID_FILE_EXPORT_KML, L"导出 KML(&K)...");
         AppendMenuW(hFile, MF_STRING, ID_FILE_EXPORT_GPX, L"导出 GPX(&G)...");
         AppendMenuW(hFile, MF_STRING, ID_FILE_EXPORT_PNG, L"导出当前画面 PNG(&P)...");
-        AppendMenuW(hFile, MF_STRING, ID_FILE_STITCH, L"选择性拼接整图 PNG(&M)...");
+        AppendMenuW(hFile, MF_STRING, ID_FILE_STITCH, L"框选区块拼接 PNG(&M)...");
         AppendMenuW(hFile, MF_SEPARATOR, 0, NULL);
         AppendMenuW(hFile, MF_STRING, ID_FILE_EXIT, L"退出(&X)");
         AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hFile, L"文件(&F)");
@@ -2927,7 +3028,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 SetCursor(LoadCursor(NULL, IDC_ARROW));
                 return TRUE;
             }
-            if (g_measureMode || g_areaMode || g_addMode) {
+            if (g_measureMode || g_areaMode || g_addMode || g_stitchSelectMode) {
                 SetCursor(LoadCursor(NULL, IDC_CROSS));
                 return TRUE;
             }
@@ -2993,6 +3094,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
         }
+        int mapHNow = g_clientH - TOOLBAR_H - STATUS_H;
+        if (g_stitchSelectMode) {
+            int my = y - TOOLBAR_H;
+            if (my >= 0 && my < mapHNow) {
+                g_stitchDragging = true;
+                g_stitchX0 = g_stitchX1 = x;
+                g_stitchY0 = g_stitchY1 = my;
+                SetCapture(hwnd);
+                g_needRender = true;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        }
         if (g_measureMode || g_areaMode) {
             int my = y - TOOLBAR_H;
             if (my >= 0 && my < g_clientH - TOOLBAR_H - STATUS_H) {
@@ -3029,6 +3143,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (g_tbSliderDrag) {
             SliderSetFromX(x);
             InvalidateToolbar(hwnd);
+            return 0;
+        }
+        if (g_stitchDragging) {
+            int mapH = g_clientH - TOOLBAR_H - STATUS_H;
+            g_stitchX1 = x;
+            g_stitchY1 = max(0, min(mapH - 1, y - TOOLBAR_H));
+            g_needRender = true;
+            InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         }
         if (g_dragNodeIdx >= 0) {
@@ -3104,6 +3226,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
         }
+        if (g_stitchDragging) {
+            int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+            int mapH = g_clientH - TOOLBAR_H - STATUS_H;
+            g_stitchX1 = x;
+            g_stitchY1 = max(0, min(mapH - 1, y - TOOLBAR_H));
+            ReleaseCapture();
+            if (abs(g_stitchX1 - g_stitchX0) >= 4 && abs(g_stitchY1 - g_stitchY0) >= 4)
+                FinishStitchSelection(hwnd);
+            else {
+                g_stitchDragging = false;
+                g_needRender = true;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        }
         if (g_dragNodeIdx >= 0) {
             g_dragNodeIdx = -1;
             ReleaseCapture();
@@ -3165,6 +3302,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         int mapH = g_clientH - TOOLBAR_H - STATUS_H;
         int my = y - TOOLBAR_H;
         if (my < 0) return 0;
+        if (g_stitchSelectMode) {
+            g_stitchSelectMode = false;
+            g_stitchDragging = false;
+            ReleaseCapture();
+            g_needRender = true;
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
         if (g_measureMode || g_areaMode) {
             g_measureMode = false;
             g_areaMode = false;
@@ -3236,6 +3381,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (vk == 'C') { SendMessageW(hwnd, WM_COMMAND, ID_TOOL_MEASURE_COPY, 0); return 0; }
             if (vk == 'B') { SendMessageW(hwnd, WM_COMMAND, ID_VIEW_BOOKMARK_ADD, 0); return 0; }
             if (vk == 'L') { SendMessageW(hwnd, WM_COMMAND, ID_VIEW_LANDMARKS, 0); return 0; }
+        }
+        if (vk == VK_ESCAPE && g_stitchSelectMode) {
+            g_stitchSelectMode = false;
+            g_stitchDragging = false;
+            g_stitchSelValid = false;
+            ReleaseCapture();
+            g_needRender = true;
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
         }
         if ((g_measureMode || g_areaMode) && vk == VK_BACK) {
             if (!g_measurePts.empty()) g_measurePts.pop_back();
