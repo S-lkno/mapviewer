@@ -204,6 +204,7 @@ bool g_darkBg = true;
 
 uint32_t g_frameSeq = 0;
 bool g_needRender = true;
+bool g_needOverlay = true;
 
 bool g_dragging = false;
 int g_downX = 0, g_downY = 0, g_lastX = 0, g_lastY = 0;
@@ -898,6 +899,7 @@ void DeleteLayer(int idx) {
 void RefreshZoomSlider() {
     g_sliderLevels = AvailableLevels();
     if (g_hwnd) {
+        g_needOverlay = true;
         RECT r = {0, 0, g_clientW, TOOLBAR_H};
         InvalidateRect(g_hwnd, &r, FALSE);
     }
@@ -1412,12 +1414,14 @@ void SliderSetFromX(int px) {
 
 void InvalidateToolbar(HWND hwnd) {
     if (!hwnd) return;
+    g_needOverlay = true;
     RECT r = {0, 0, g_clientW, TOOLBAR_H};
     InvalidateRect(hwnd, &r, FALSE);
 }
 
 void InvalidateStatus(HWND hwnd) {
     if (!hwnd) return;
+    g_needOverlay = true;
     RECT r = {0, g_clientH - STATUS_H, g_clientW, g_clientH};
     InvalidateRect(hwnd, &r, FALSE);
 }
@@ -1789,7 +1793,28 @@ void RenderToBackBuffer() {
     DrawMeasure(g, mapH);
     g.Restore(st);
     DrawStatus(g, g_clientH - STATUS_H);
+    // 工具栏和文字覆盖层也画进后台缓冲，最后统一一次性贴到屏幕，避免拖动时闪烁
+    HDC bhdc = g.GetHDC();
+    DrawToolbar(bhdc);
+    DrawTextOverlays(bhdc, TOOLBAR_H, mapH, true);
+    g.ReleaseHDC(bhdc);
     PrefetchNeighbors();
+}
+
+void RenderOverlaysToBackBuffer() {
+    if (!g_backBuffer) return;
+    int mapH = g_clientH - TOOLBAR_H - STATUS_H;
+    if (mapH < 1) mapH = 1;
+    Graphics g(g_backBuffer);
+    HDC bhdc = g.GetHDC();
+    // 重画状态栏底色，避免文字变化时留下残影
+    HBRUSH sb = CreateSolidBrush(RGB(30, 34, 40));
+    RECT sr = {0, g_clientH - STATUS_H, g_clientW, g_clientH};
+    FillRect(bhdc, &sr, sb);
+    DeleteObject(sb);
+    DrawToolbar(bhdc);
+    DrawTextOverlays(bhdc, TOOLBAR_H, mapH, true);
+    g.ReleaseHDC(bhdc);
 }
 
 // ================= 输入对话框 =================
@@ -3055,14 +3080,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (g_needRender) {
             RenderToBackBuffer();
             g_needRender = false;
+            g_needOverlay = false;
+        } else if (g_needOverlay) {
+            RenderOverlaysToBackBuffer();
+            g_needOverlay = false;
         }
         if (g_backBuffer) {
-            {
-                Graphics g(hdc);
-                g.DrawImage(g_backBuffer, 0, 0, g_clientW, g_clientH);
-            }
-            DrawToolbar(hdc);
-            DrawTextOverlays(hdc, TOOLBAR_H, g_clientH - TOOLBAR_H - STATUS_H, true);
+            Graphics g(hdc);
+            g.DrawImage(g_backBuffer, 0, 0, g_clientW, g_clientH);
         }
         EndPaint(hwnd, &ps);
         return 0;
