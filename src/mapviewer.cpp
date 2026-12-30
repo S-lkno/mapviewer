@@ -189,8 +189,8 @@ vector<TbItem> g_tbItems;
 int g_tbHover = 0;
 int g_tbPressed = 0;
 bool g_tbSliderDrag = false;
-static const int TB_SLIDER_X = 50;
-static const int TB_SLIDER_W = 170;
+static const int TB_SLIDER_X = 204;
+static const int TB_SLIDER_W = 150;
 static const int TB_SLIDER_PAD = 7;
 wstring g_statusText; // 临时提示（扫描/错误信息）
 vector<PtFeature> g_points;
@@ -257,6 +257,7 @@ enum {
     ID_BTN_BOUNDARY = 1014,
     ID_BTN_GCJFIX = 1015,
     ID_FILE_IMPORT_BOUNDARY = 1016,
+    ID_BTN_MORE = 1017,
     ID_LAYER_TOGGLE_BASE = 2000,
     ID_LAYER_DELETE_BASE = 2100,
     ID_LAYER_CLEAR_ALL = 2200,
@@ -1512,17 +1513,19 @@ void LayoutToolbar() {
         it.label = text;
         g_tbItems.push_back(it);
     };
-    // 滑块后紧跟 - / +，再适合窗口和级别文字
-    add(ID_VIEW_ZOOMOUT, L"－", 228, 30);
-    add(ID_VIEW_ZOOMIN, L"＋", 264, 30);
-    add(ID_VIEW_FIT, L"适合窗口", 300, 74);
-    // 右侧功能组
-    add(ID_BTN_ADD_LAYER, L"添加图层", 502, 74);
-    add(ID_BTN_LAYERS, L"图层", 582, 52);
-    add(ID_BTN_MEASURE, g_areaMode ? L"测面中" : (g_measureMode ? L"测距中" : L"测距"), 640, 58);
-    add(ID_BTN_BOUNDARY, L"边界", 704, 56);
-    add(ID_BTN_GCJFIX, L"纠偏", 766, 56);
-    add(ID_BTN_SAVE, L"保存", 828, 58);
+    // 左侧：地图来源与图层
+    add(ID_BTN_ADD_LAYER, L"添加图层", 12, 74);
+    add(ID_BTN_LAYERS, L"图层", 92, 52);
+    // 中间：级别与缩放
+    add(ID_VIEW_ZOOMOUT, L"－", 450, 30);
+    add(ID_VIEW_ZOOMIN, L"＋", 486, 30);
+    add(ID_VIEW_FIT, L"适合窗口", 522, 70);
+    // 右侧：主要工具
+    add(ID_BTN_MEASURE, g_areaMode ? L"测面中" : (g_measureMode ? L"测距中" : L"测距"), 612, 56);
+    add(ID_BTN_BOUNDARY, L"边界", 674, 52);
+    add(ID_BTN_GCJFIX, L"纠偏", 732, 52);
+    add(ID_BTN_SAVE, L"保存", 790, 52);
+    add(ID_BTN_MORE, L"更多 ▾", 848, 58);
 }
 
 bool TbButtonContains(int id, int px, int py) {
@@ -1599,7 +1602,8 @@ void DrawToolbar(HDC hdc) {
     HGDIOBJ oldPen = SelectObject(hdc, linePen);
     MoveToEx(hdc, 0, TOOLBAR_H - 1, NULL);
     LineTo(hdc, g_clientW, TOOLBAR_H - 1);
-    MoveToEx(hdc, 492, 10, NULL); LineTo(hdc, 492, TOOLBAR_H - 11);
+    MoveToEx(hdc, 154, 10, NULL); LineTo(hdc, 154, TOOLBAR_H - 11);
+    MoveToEx(hdc, 602, 10, NULL); LineTo(hdc, 602, TOOLBAR_H - 11);
     SelectObject(hdc, oldPen);
     DeleteObject(linePen);
 
@@ -1613,13 +1617,13 @@ void DrawToolbar(HDC hdc) {
         DrawTextW(hdc, s.c_str(), (int)s.size(), &rc, fmt | DT_SINGLELINE | DT_VCENTER);
     };
 
-    drawText(L"级别", 14, 0, 46, TOOLBAR_H, RGB(150, 163, 180), DT_LEFT);
+    drawText(L"级别", 166, 0, 202, TOOLBAR_H, RGB(150, 163, 180), DT_LEFT);
     wchar_t ztext[128];
     if (g_curZ >= 0)
-        swprintf(ztext, 128, L"Z=%d  (%d张)", g_curZ, TileCountAtLevel(g_curZ));
+        swprintf(ztext, 128, L"Z=%d (%d张)", g_curZ, TileCountAtLevel(g_curZ));
     else
         swprintf(ztext, 128, L"未加载");
-    drawText(ztext, 384, 0, 490, TOOLBAR_H, RGB(230, 237, 243), DT_LEFT);
+    drawText(ztext, 360, 0, 448, TOOLBAR_H, RGB(230, 237, 243), DT_LEFT);
 
     // ===== 滑块 =====
     int trackL = TB_SLIDER_X, trackR = TB_SLIDER_X + TB_SLIDER_W;
@@ -2853,6 +2857,36 @@ int LayerTileCount(const MapLayer& lay) {
     return n;
 }
 
+void ShowMoreMenu(HWND hwnd) {
+    LayoutToolbar();
+    int bx = 848;
+    for (auto& it : g_tbItems) {
+        if (it.id == ID_BTN_MORE) { bx = it.x; break; }
+    }
+    HMENU h = CreatePopupMenu();
+    AppendMenuW(h, MF_STRING, ID_TOOL_AREA, L"面积测量(&A)");
+    AppendMenuW(h, MF_STRING, ID_TOOL_MEASURE_COPY, L"复制测量结果(&C)\tCtrl+C");
+    AppendMenuW(h, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(h, MF_STRING | (g_measureUnit == 0 ? MF_CHECKED : 0), ID_TOOL_UNIT_METRIC, L"单位：公制自动 (m/km)");
+    AppendMenuW(h, MF_STRING | (g_measureUnit == 1 ? MF_CHECKED : 0), ID_TOOL_UNIT_KM, L"单位：固定公里 (km)");
+    AppendMenuW(h, MF_STRING | (g_measureUnit == 2 ? MF_CHECKED : 0), ID_TOOL_UNIT_NMI, L"单位：海里 (nm)");
+    AppendMenuW(h, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(h, MF_STRING, ID_VIEW_LANDMARKS, L"地标列表 / 搜索(&L)\tCtrl+L");
+    AppendMenuW(h, MF_STRING, ID_FILE_IMPORT_VEC, L"导入 KML/GPX(&I)...");
+    AppendMenuW(h, MF_STRING, ID_FILE_IMPORT_BOUNDARY, L"导入边界线 KML(&B)...");
+    AppendMenuW(h, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(h, MF_STRING, ID_VIEW_BOOKMARK_ADD, L"添加当前视图书签(&K)\tCtrl+B");
+    AppendMenuW(h, MF_STRING, ID_VIEW_FULLSCREEN, L"全屏(&F)\tF11");
+    AppendMenuW(h, MF_STRING, ID_HELP_KEYS, L"快捷键说明(&H)\tF1");
+    POINT pt = {bx, TOOLBAR_H};
+    ClientToScreen(hwnd, &pt);
+    SetForegroundWindow(hwnd);
+    int cmd = (int)TrackPopupMenu(h, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+        pt.x, pt.y, 0, hwnd, NULL);
+    DestroyMenu(h);
+    if (cmd) SendMessageW(hwnd, WM_COMMAND, (WPARAM)cmd, 0);
+}
+
 void AddLayerInteractive(HWND hwnd) {
     wstring folder = BrowseFolder(hwnd);
     if (folder.empty()) return;
@@ -3787,6 +3821,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
         case ID_BTN_LAYERS:
             ShowLayerMenu(hwnd);
+            break;
+        case ID_BTN_MORE:
+            ShowMoreMenu(hwnd);
             break;
         case ID_FILE_IMPORT_BOUNDARY:
             ImportBoundaryFiles(hwnd);
