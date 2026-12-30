@@ -903,6 +903,27 @@ bool DirExistsW(const wstring& p) {
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+bool HasNumericSubdir(const wstring& dir) {
+    wstring pattern = dir + L"\\*";
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool found = false;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && IsNumberDir(fd.cFileName)) {
+            found = true;
+            break;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return found;
+}
+
+wstring LayerTypeName(const MapLayer& lay) {
+    return lay.type == 1 ? L"混合图" : L"道路图";
+}
+
 vector<int> AvailableLevels() {
     vector<int> zs;
     for (auto& lay : g_layers) {
@@ -967,8 +988,8 @@ bool GetLevelBounds(int z, int& minX, int& maxX, int& minY, int& maxY) {
     return any;
 }
 
-bool AddTileLayer(const wstring& root, bool* addedFirst = nullptr) {
-    MapLayer lay;
+bool ScanLayerRoot(const wstring& root, MapLayer& lay) {
+    lay = MapLayer();
     lay.name = BaseNameOf(root);
     if (lay.name.empty()) lay.name = L"图层";
     lay.root = root;
@@ -982,24 +1003,70 @@ bool AddTileLayer(const wstring& root, bool* addedFirst = nullptr) {
         ScanDir(ovDir, stack, lay.overlayLevels);
         if (lay.levels.empty() && lay.overlayLevels.empty()) return false;
         lay.type = 1;
-    } else {
-        vector<wstring> stack;
-        ScanDir(root, stack, lay.levels);
-        if (lay.levels.empty()) return false;
-        lay.type = 0;
+        return true;
     }
+    if (!HasNumericSubdir(root)) return false;
+    vector<wstring> stack;
+    ScanDir(root, stack, lay.levels);
+    if (lay.levels.empty()) return false;
+    lay.type = 0;
+    return true;
+}
+
+void PushLayer(MapLayer&& lay) {
     lay.id = g_nextLayerId++;
-    // 同名图层自动加序号
     for (auto& old : g_layers) {
         if (old.name == lay.name) {
             lay.name += L" (" + to_wstring(lay.id) + L")";
             break;
         }
     }
-    bool first = g_layers.empty();
     g_layers.push_back(std::move(lay));
+}
+
+void FindTileLayersInRoot(const wstring& root, int depth, vector<MapLayer>& out) {
+    MapLayer lay;
+    if (ScanLayerRoot(root, lay)) {
+        out.push_back(std::move(lay));
+        return;
+    }
+    if (depth <= 0) return;
+    wstring pattern = root + L"\\*";
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    vector<wstring> subdirs;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        subdirs.push_back(root + L"\\" + fd.cFileName);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    sort(subdirs.begin(), subdirs.end());
+    for (auto& sub : subdirs) FindTileLayersInRoot(sub, depth - 1, out);
+}
+
+bool AddTileLayer(const wstring& root, bool* addedFirst = nullptr) {
+    vector<MapLayer> found;
+    FindTileLayersInRoot(root, 2, found);
+    if (found.empty()) return false;
+    bool first = g_layers.empty();
+    for (auto& lay : found) PushLayer(std::move(lay));
     if (addedFirst) *addedFirst = first;
     return true;
+}
+
+wstring CurrentMapTypeSummary() {
+    bool road = false, hyb = false;
+    for (auto& lay : g_layers) {
+        if (!lay.visible) continue;
+        if (lay.type == 1) hyb = true; else road = true;
+    }
+    if (road && hyb) return L"道路+混合";
+    if (hyb) return L"混合图";
+    if (road) return L"道路图";
+    return L"未加载";
 }
 
 void RefreshZoomSlider();
@@ -1699,9 +1766,10 @@ void DrawToolbar(HDC hdc) {
     if (g_clientW > 1160) {
         int vis = 0;
         for (auto& lay : g_layers) if (lay.visible) vis++;
-        wchar_t info[160];
-        swprintf(info, 160, L"可见图层 %d/%d  ·  总瓦片 %d", vis, (int)g_layers.size(), TotalTileCount());
-        drawText(info, g_clientW - 330, 0, g_clientW - 14, TOOLBAR_H, RGB(126, 180, 126), DT_RIGHT);
+        wchar_t info[192];
+        wstring typeText = CurrentMapTypeSummary();
+        swprintf(info, 192, L"%s · 图层 %d/%d · 瓦片 %d", typeText.c_str(), vis, (int)g_layers.size(), TotalTileCount());
+        drawText(info, g_clientW - 360, 0, g_clientW - 14, TOOLBAR_H, RGB(126, 180, 126), DT_RIGHT);
     }
     SelectObject(hdc, oldFont);
 }
@@ -2940,7 +3008,7 @@ void ShowLayerMenu(HWND hwnd) {
     } else {
         for (int i = 0; i < (int)g_layers.size(); i++) {
             MapLayer& lay = g_layers[i];
-            wstring label = lay.name + (lay.type == 1 ? L" [混合]" : L"") +
+            wstring label = lay.name + L" [" + LayerTypeName(lay) + L"]" +
                 L"  (" + to_wstring(LayerTileCount(lay)) + L"张)";
             AppendMenuW(h, MF_STRING | (lay.visible ? MF_CHECKED : MF_UNCHECKED),
                 ID_LAYER_TOGGLE_BASE + i, label.c_str());
