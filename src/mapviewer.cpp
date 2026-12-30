@@ -93,8 +93,6 @@ struct ViewBookmark {
     double camX, camY, scale;
 };
 
-
-
 struct PtFeature {
     double lon, lat;
     wstring name, desc, source;
@@ -112,6 +110,13 @@ struct PolyFeature {
     vector<vector<pair<double,double>>> rings;
     wstring name, desc, source;
     uint32_t color;
+};
+
+struct BoundaryLayer {
+    wstring name;   // 文件名去掉扩展名，如 XXX.kml -> XXX
+    wstring path;
+    bool visible = true;
+    vector<LineFeature> lines;
 };
 
 struct InputDlgData {
@@ -155,9 +160,12 @@ bool g_measureMode = false;
 bool g_areaMode = false;
 bool g_lastMeasureArea = false;
 bool g_gcjFix = true;            // WGS84 -> GCJ-02 坐标纠偏（高德/MapABC 瓦片）
-bool g_showBoundaries = true;    // 显示边界线
+bool g_showBoundaries = true;    // 新加载边界线的默认可见状态
 bool g_parseToBoundary = false;  // 导入时标记为边界线
-vector<LineFeature> g_boundaries;
+vector<BoundaryLayer> g_boundaries;
+BoundaryLayer* g_currentBoundaryTarget = nullptr;
+HMENU g_hBoundaryMenu = nullptr;
+bool AnyBoundaryVisible();
 bool g_stitchSelectMode = false;
 bool g_stitchDragging = false;
 bool g_stitchSelValid = false;
@@ -189,7 +197,7 @@ vector<TbItem> g_tbItems;
 int g_tbHover = 0;
 int g_tbPressed = 0;
 bool g_tbSliderDrag = false;
-static const int TB_SLIDER_X = 204;
+static const int TB_SLIDER_X = 12;
 static const int TB_SLIDER_W = 150;
 static const int TB_SLIDER_PAD = 7;
 wstring g_statusText; // 临时提示（扫描/错误信息）
@@ -264,6 +272,10 @@ enum {
     ID_LAYER_UP_BASE = 2300,
     ID_LAYER_DOWN_BASE = 2400,
     ID_LAYER_OPACITY_BASE = 2500,
+    ID_BOUNDARY_TOGGLE_BASE = 2700,
+    ID_BOUNDARY_SHOW_ALL = 2800,
+    ID_BOUNDARY_HIDE_ALL = 2801,
+    ID_BOUNDARY_CLEAR_ALL = 2802,
     ID_FILE_STITCH = 1009,
     ID_EDIT_UNDO = 1501,
     ID_EDIT_REDO = 1502,
@@ -545,7 +557,7 @@ void AddLine(const vector<pair<double,double>>& coords, const wstring& name, con
     l.name = name; l.desc = desc; l.source = source;
     if (g_parseToBoundary) {
         l.color = 0xFFFF5252;
-        g_boundaries.push_back(l);
+        if (g_currentBoundaryTarget) g_currentBoundaryTarget->lines.push_back(l);
     } else {
         l.color = PALETTE[g_colorIdx++ % 8];
         g_lines.push_back(l);
@@ -1411,8 +1423,9 @@ void DrawFeatures(Graphics& g, int mapH) {
         }
     }
 
-    if (g_showBoundaries) {
-        for (auto& line : g_boundaries) {
+    for (auto& bl : g_boundaries) {
+        if (!bl.visible) continue;
+        for (auto& line : bl.lines) {
             if (line.coords.size() < 2) continue;
             vector<PointF> pts;
             pts.reserve(line.coords.size());
@@ -1513,19 +1526,21 @@ void LayoutToolbar() {
         it.label = text;
         g_tbItems.push_back(it);
     };
-    // 左侧：地图来源与图层
-    add(ID_BTN_ADD_LAYER, L"添加图层", 12, 74);
-    add(ID_BTN_LAYERS, L"图层", 92, 52);
-    // 中间：级别与缩放
-    add(ID_VIEW_ZOOMOUT, L"－", 450, 30);
-    add(ID_VIEW_ZOOMIN, L"＋", 486, 30);
-    add(ID_VIEW_FIT, L"适合窗口", 522, 70);
-    // 右侧：主要工具
-    add(ID_BTN_MEASURE, g_areaMode ? L"测面中" : (g_measureMode ? L"测距中" : L"测距"), 612, 56);
-    add(ID_BTN_BOUNDARY, L"边界", 674, 52);
-    add(ID_BTN_GCJFIX, L"纠偏", 732, 52);
-    add(ID_BTN_SAVE, L"保存", 790, 52);
-    add(ID_BTN_MORE, L"更多 ▾", 848, 58);
+    // 1. 滑块在最左，- / + 紧挨滑块
+    add(ID_VIEW_ZOOMOUT, L"－", 168, 28);
+    add(ID_VIEW_ZOOMIN, L"＋", 200, 28);
+    // 2. 图层组：添加图层 / 选择图层
+    add(ID_BTN_ADD_LAYER, L"添加图层", 322, 70);
+    add(ID_BTN_LAYERS, L"选择图层", 398, 70);
+    // 3. 边界线组
+    add(ID_BTN_BOUNDARY, L"边界线 ▾", 488, 76);
+    // 4. 标签组：标签导入 / 保存 / 标签查找
+    add(ID_FILE_IMPORT_VEC, L"标签导入", 584, 70);
+    add(ID_BTN_SAVE, L"保存", 660, 48);
+    add(ID_VIEW_LANDMARKS, L"标签查找", 714, 70);
+    // 5. 工具组：测量 / 更多
+    add(ID_BTN_MEASURE, g_areaMode ? L"测面中" : (g_measureMode ? L"测距中" : L"测量"), 804, 56);
+    add(ID_BTN_MORE, L"更多 ▾", 868, 58);
 }
 
 bool TbButtonContains(int id, int px, int py) {
@@ -1602,8 +1617,10 @@ void DrawToolbar(HDC hdc) {
     HGDIOBJ oldPen = SelectObject(hdc, linePen);
     MoveToEx(hdc, 0, TOOLBAR_H - 1, NULL);
     LineTo(hdc, g_clientW, TOOLBAR_H - 1);
-    MoveToEx(hdc, 154, 10, NULL); LineTo(hdc, 154, TOOLBAR_H - 11);
-    MoveToEx(hdc, 602, 10, NULL); LineTo(hdc, 602, TOOLBAR_H - 11);
+    MoveToEx(hdc, 312, 10, NULL); LineTo(hdc, 312, TOOLBAR_H - 11);
+    MoveToEx(hdc, 478, 10, NULL); LineTo(hdc, 478, TOOLBAR_H - 11);
+    MoveToEx(hdc, 574, 10, NULL); LineTo(hdc, 574, TOOLBAR_H - 11);
+    MoveToEx(hdc, 794, 10, NULL); LineTo(hdc, 794, TOOLBAR_H - 11);
     SelectObject(hdc, oldPen);
     DeleteObject(linePen);
 
@@ -1617,13 +1634,10 @@ void DrawToolbar(HDC hdc) {
         DrawTextW(hdc, s.c_str(), (int)s.size(), &rc, fmt | DT_SINGLELINE | DT_VCENTER);
     };
 
-    drawText(L"级别", 166, 0, 202, TOOLBAR_H, RGB(150, 163, 180), DT_LEFT);
-    wchar_t ztext[128];
-    if (g_curZ >= 0)
-        swprintf(ztext, 128, L"Z=%d (%d张)", g_curZ, TileCountAtLevel(g_curZ));
-    else
-        swprintf(ztext, 128, L"未加载");
-    drawText(ztext, 360, 0, 448, TOOLBAR_H, RGB(230, 237, 243), DT_LEFT);
+    wchar_t ztext[64];
+    if (g_curZ >= 0) swprintf(ztext, 64, L"Z=%d", g_curZ);
+    else swprintf(ztext, 64, L"未加载");
+    drawText(ztext, 234, 0, 306, TOOLBAR_H, RGB(230, 237, 243), DT_LEFT);
 
     // ===== 滑块 =====
     int trackL = TB_SLIDER_X, trackR = TB_SLIDER_X + TB_SLIDER_W;
@@ -1657,8 +1671,7 @@ void DrawToolbar(HDC hdc) {
     // ===== 按钮 =====
     for (auto& it : g_tbItems) {
         bool active = (it.id == ID_BTN_MEASURE && (g_measureMode || g_areaMode)) ||
-                      (it.id == ID_BTN_BOUNDARY && g_showBoundaries) ||
-                      (it.id == ID_BTN_GCJFIX && g_gcjFix);
+                      (it.id == ID_BTN_BOUNDARY && AnyBoundaryVisible());
         bool hover = (g_tbHover == it.id);
         bool pressed = (g_tbPressed == it.id);
         bool isSave = (it.id == ID_BTN_SAVE);
@@ -2840,7 +2853,6 @@ void UpdateMenuChecks(HWND hwnd) {
     CheckMenuItem(hMenu, ID_VIEW_GRID, MF_BYCOMMAND | (g_grid ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(hMenu, ID_VIEW_LABELS, MF_BYCOMMAND | (g_showLabels ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(hMenu, ID_VIEW_BG, MF_BYCOMMAND | (g_darkBg ? MF_CHECKED : MF_UNCHECKED));
-    CheckMenuItem(hMenu, ID_VIEW_BOUNDARY, MF_BYCOMMAND | (g_showBoundaries ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(hMenu, ID_VIEW_GCJFIX, MF_BYCOMMAND | (g_gcjFix ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(hMenu, ID_LABEL_ADD, MF_BYCOMMAND | (g_addMode ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(hMenu, ID_TOOL_MEASURE, MF_BYCOMMAND | (g_measureMode ? MF_CHECKED : MF_UNCHECKED));
@@ -2857,12 +2869,23 @@ int LayerTileCount(const MapLayer& lay) {
     return n;
 }
 
-void ShowMoreMenu(HWND hwnd) {
+POINT GetToolbarItemBottomScreen(HWND hwnd, int id) {
     LayoutToolbar();
-    int bx = 848;
     for (auto& it : g_tbItems) {
-        if (it.id == ID_BTN_MORE) { bx = it.x; break; }
+        if (it.id == id) {
+            POINT p = {it.x, TOOLBAR_H};
+            ClientToScreen(hwnd, &p);
+            return p;
+        }
     }
+    RECT rc;
+    GetWindowRect(hwnd, &rc);
+    POINT p = {rc.left, rc.top + TOOLBAR_H};
+    return p;
+}
+
+void ShowMoreMenu(HWND hwnd) {
+    POINT pt = GetToolbarItemBottomScreen(hwnd, ID_BTN_MORE);
     HMENU h = CreatePopupMenu();
     AppendMenuW(h, MF_STRING, ID_TOOL_AREA, L"面积测量(&A)");
     AppendMenuW(h, MF_STRING, ID_TOOL_MEASURE_COPY, L"复制测量结果(&C)\tCtrl+C");
@@ -2875,11 +2898,12 @@ void ShowMoreMenu(HWND hwnd) {
     AppendMenuW(h, MF_STRING, ID_FILE_IMPORT_VEC, L"导入 KML/GPX(&I)...");
     AppendMenuW(h, MF_STRING, ID_FILE_IMPORT_BOUNDARY, L"导入边界线 KML(&B)...");
     AppendMenuW(h, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(h, MF_STRING, ID_VIEW_FIT, L"适合窗口(&F)\tR");
+    AppendMenuW(h, MF_STRING | (g_gcjFix ? MF_CHECKED : 0), ID_VIEW_GCJFIX, L"WGS84→GCJ-02 坐标纠偏");
+    AppendMenuW(h, MF_SEPARATOR, 0, NULL);
     AppendMenuW(h, MF_STRING, ID_VIEW_BOOKMARK_ADD, L"添加当前视图书签(&K)\tCtrl+B");
     AppendMenuW(h, MF_STRING, ID_VIEW_FULLSCREEN, L"全屏(&F)\tF11");
     AppendMenuW(h, MF_STRING, ID_HELP_KEYS, L"快捷键说明(&H)\tF1");
-    POINT pt = {bx, TOOLBAR_H};
-    ClientToScreen(hwnd, &pt);
     SetForegroundWindow(hwnd);
     int cmd = (int)TrackPopupMenu(h, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
         pt.x, pt.y, 0, hwnd, NULL);
@@ -2943,10 +2967,7 @@ void ShowLayerMenu(HWND hwnd) {
         AppendMenuW(h, MF_POPUP, (UINT_PTR)hDel, L"删除图层");
         AppendMenuW(h, MF_STRING, ID_LAYER_CLEAR_ALL, L"清除全部图层");
     }
-    RECT rc;
-    HWND anchor = g_hwndLayersBtn ? g_hwndLayersBtn : hwnd;
-    GetWindowRect(anchor, &rc);
-    POINT pt = {rc.left, rc.bottom};
+    POINT pt = GetToolbarItemBottomScreen(hwnd, ID_BTN_LAYERS);
     SetForegroundWindow(hwnd);
     int cmd = (int)TrackPopupMenu(h, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
         pt.x, pt.y, 0, hwnd, NULL);
@@ -3138,22 +3159,105 @@ void ImportDroppedFiles(HWND hwnd, HDROP hDrop) {
     }
 }
 
+wstring FileBaseNameNoExt(const wstring& path) {
+    wstring name = BaseNameOf(path);
+    size_t dot = name.rfind(L'.');
+    if (dot != wstring::npos && dot > 0) name = name.substr(0, dot);
+    return name;
+}
+
+bool LoadBoundaryFile(const wstring& path, bool visible) {
+    vector<BYTE> bytes = ReadAllBytes(path);
+    if (bytes.empty()) return false;
+    wstring text = BytesToWString(bytes);
+    wstring ext = GetExtLower(path);
+    BoundaryLayer bl;
+    bl.name = FileBaseNameNoExt(path);
+    bl.path = path;
+    bl.visible = visible;
+    g_currentBoundaryTarget = &bl;
+    g_parseToBoundary = true;
+    if (ext == L".kml") ParseKml(text);
+    else if (ext == L".gpx") ParseGpx(text);
+    g_parseToBoundary = false;
+    g_currentBoundaryTarget = nullptr;
+    if (bl.lines.empty()) return false;
+    for (auto& old : g_boundaries) {
+        if (old.path == path || old.name == bl.name) {
+            old = bl;
+            return true;
+        }
+    }
+    g_boundaries.push_back(std::move(bl));
+    return true;
+}
+
+int LoadBoundaryPath(const wstring& path, bool visible) {
+    int loaded = 0;
+    if (DirExistsW(path)) {
+        vector<wstring> files;
+        wstring pattern = path + L"\\*";
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                wstring ext = GetExtLower(fd.cFileName);
+                if (ext == L".kml" || ext == L".gpx")
+                    files.push_back(path + L"\\" + fd.cFileName);
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+        sort(files.begin(), files.end());
+        for (auto& f : files) if (LoadBoundaryFile(f, visible)) loaded++;
+    } else {
+        if (LoadBoundaryFile(path, visible)) loaded = 1;
+    }
+    return loaded;
+}
+
+bool AnyBoundaryVisible() {
+    for (auto& bl : g_boundaries)
+        if (bl.visible && !bl.lines.empty()) return true;
+    return false;
+}
+
+void PopulateBoundaryMenu(HMENU h) {
+    while (GetMenuItemCount(h) > 0) DeleteMenu(h, 0, MF_BYPOSITION);
+    if (g_boundaries.empty()) {
+        AppendMenuW(h, MF_STRING | MF_GRAYED, 0, L"(未加载边界文件)");
+    } else {
+        for (int i = 0; i < (int)g_boundaries.size() && i < 90; i++) {
+            AppendMenuW(h, MF_STRING | (g_boundaries[i].visible ? MF_CHECKED : MF_UNCHECKED),
+                ID_BOUNDARY_TOGGLE_BASE + i, g_boundaries[i].name.c_str());
+        }
+        AppendMenuW(h, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(h, MF_STRING, ID_BOUNDARY_SHOW_ALL, L"全部显示");
+        AppendMenuW(h, MF_STRING, ID_BOUNDARY_HIDE_ALL, L"全部隐藏");
+        AppendMenuW(h, MF_STRING, ID_BOUNDARY_CLEAR_ALL, L"清除全部边界线");
+        AppendMenuW(h, MF_SEPARATOR, 0, NULL);
+    }
+    AppendMenuW(h, MF_STRING, ID_FILE_IMPORT_BOUNDARY, L"导入边界线 KML(&B)...");
+}
+
+void ShowBoundaryMenu(HWND hwnd) {
+    HMENU h = CreatePopupMenu();
+    PopulateBoundaryMenu(h);
+    POINT pt = GetToolbarItemBottomScreen(hwnd, ID_BTN_BOUNDARY);
+    SetForegroundWindow(hwnd);
+    int cmd = (int)TrackPopupMenu(h, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+        pt.x, pt.y, 0, hwnd, NULL);
+    DestroyMenu(h);
+    if (cmd) SendMessageW(hwnd, WM_COMMAND, (WPARAM)cmd, 0);
+}
+
 void ImportBoundaryFiles(HWND hwnd) {
     auto files = OpenVectorFiles(hwnd);
     if (files.empty()) return;
     size_t before = g_boundaries.size();
-    g_parseToBoundary = true;
-    for (auto& f : files) {
-        vector<BYTE> bytes = ReadAllBytes(f);
-        if (bytes.empty()) continue;
-        wstring text = BytesToWString(bytes);
-        wstring ext = GetExtLower(f);
-        if (ext == L".kml") ParseKml(text);
-        else if (ext == L".gpx") ParseGpx(text);
-    }
-    g_parseToBoundary = false;
-    if (g_boundaries.size() > before) {
-        g_showBoundaries = true;
+    int loaded = 0;
+    for (auto& f : files) if (LoadBoundaryFile(f, true)) loaded++;
+    if (loaded > 0 || g_boundaries.size() > before) {
         UpdateMenuChecks(hwnd);
         g_needRender = true;
         InvalidateRect(hwnd, NULL, FALSE);
@@ -3259,17 +3363,10 @@ void LoadConfigAndAutoOpen() {
         wstring path = ResolveConfigPath(v);
         AddTileLayer(path);
     }
-    g_parseToBoundary = true;
     for (auto& kv : boundaryPaths) {
         wstring path = ResolveConfigPath(kv.second);
-        vector<BYTE> b = ReadAllBytes(path);
-        if (b.empty()) continue;
-        wstring t = BytesToWString(b);
-        wstring ext = GetExtLower(path);
-        if (ext == L".kml") ParseKml(t);
-        else if (ext == L".gpx") ParseGpx(t);
+        LoadBoundaryPath(path, g_showBoundaries);
     }
-    g_parseToBoundary = false;
 
     vector<int> zs = AvailableLevels();
     if (!zs.empty()) {
@@ -3332,7 +3429,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         AppendMenuW(hView, MF_STRING, ID_VIEW_GRID, L"显示瓦片网格(&G)");
         AppendMenuW(hView, MF_STRING, ID_VIEW_LABELS, L"显示标签(&L)");
         AppendMenuW(hView, MF_STRING, ID_VIEW_BG, L"深色背景(&B)");
-        AppendMenuW(hView, MF_STRING, ID_VIEW_BOUNDARY, L"显示边界线(&D)");
+        g_hBoundaryMenu = CreatePopupMenu();
+        AppendMenuW(hView, MF_POPUP, (UINT_PTR)g_hBoundaryMenu, L"边界线(&D)");
         AppendMenuW(hView, MF_STRING, ID_VIEW_GCJFIX, L"坐标纠偏 WGS84→GCJ-02(&C)");
         AppendMenuW(hView, MF_SEPARATOR, 0, NULL);
         AppendMenuW(hView, MF_STRING, ID_VIEW_LANDMARKS, L"地标列表/搜索(&L)...\tCtrl+L");
@@ -3396,6 +3494,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
     case WM_INITMENUPOPUP: {
         if ((HMENU)wParam == g_hBookmarkMenu) PopulateBookmarkMenu();
+        if ((HMENU)wParam == g_hBoundaryMenu) PopulateBoundaryMenu(g_hBoundaryMenu);
         break;
     }
     case WM_DROPFILES: {
@@ -3828,13 +3927,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_FILE_IMPORT_BOUNDARY:
             ImportBoundaryFiles(hwnd);
             break;
-        case ID_VIEW_BOUNDARY:
         case ID_BTN_BOUNDARY:
-            if (id == ID_BTN_BOUNDARY && g_boundaries.empty()) {
-                ImportBoundaryFiles(hwnd);
-                break;
-            }
-            g_showBoundaries = !g_showBoundaries;
+            ShowBoundaryMenu(hwnd);
+            break;
+        case ID_BOUNDARY_SHOW_ALL:
+            for (auto& bl : g_boundaries) bl.visible = true;
+            UpdateMenuChecks(hwnd);
+            g_needRender = true;
+            InvalidateRect(hwnd, NULL, FALSE);
+            break;
+        case ID_BOUNDARY_HIDE_ALL:
+            for (auto& bl : g_boundaries) bl.visible = false;
+            UpdateMenuChecks(hwnd);
+            g_needRender = true;
+            InvalidateRect(hwnd, NULL, FALSE);
+            break;
+        case ID_BOUNDARY_CLEAR_ALL:
+            g_boundaries.clear();
             UpdateMenuChecks(hwnd);
             g_needRender = true;
             InvalidateRect(hwnd, NULL, FALSE);
@@ -4033,6 +4142,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         default:
             if (id >= ID_BOOKMARK_FIRST && id <= ID_BOOKMARK_LAST) {
                 GotoBookmark(hwnd, id - ID_BOOKMARK_FIRST);
+            } else if (id >= ID_BOUNDARY_TOGGLE_BASE && id < ID_BOUNDARY_TOGGLE_BASE + 90) {
+                int idx = id - ID_BOUNDARY_TOGGLE_BASE;
+                if (idx >= 0 && idx < (int)g_boundaries.size()) {
+                    g_boundaries[idx].visible = !g_boundaries[idx].visible;
+                    UpdateMenuChecks(hwnd);
+                    g_needRender = true;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
             }
             break;
         }

@@ -31,5 +31,6 @@ Level=auto
 2=data/mapabc
 
 [Boundaries]
-; 每行一个边界 KML/GPX 文件
-1=data/boundaries.kml
+; 可填一个目录（自动扫描目录下所有 .kml/.gpx，菜单名即文件名去掉扩展名）
+; 也可像下面这样逐个列出文件
+1=data/boundaries
