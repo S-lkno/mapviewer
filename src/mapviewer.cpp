@@ -47,9 +47,9 @@ struct TileLevel {
 enum TileState { TILE_LOADING = 0, TILE_READY = 1, TILE_FAILED = 2 };
 
 struct CacheKey {
-    int layer, z, x, y;
+    int layer, z, x, y, sub; // sub: 0=道路/卫星底图, 1=混合图道路叠加层
     bool operator==(const CacheKey& o) const {
-        return layer == o.layer && z == o.z && x == o.x && y == o.y;
+        return layer == o.layer && z == o.z && x == o.x && y == o.y && sub == o.sub;
     }
 };
 
@@ -59,6 +59,7 @@ struct CacheKeyHash {
         h ^= (uint64_t)(uint32_t)k.z * 0xBF58476D1CE4E5B9ull + (h << 6) + (h >> 2);
         h ^= (uint64_t)(uint32_t)k.x * 0x94D049BB133111EBull + (h << 6) + (h >> 2);
         h ^= (uint64_t)(uint32_t)k.y + (h << 6) + (h >> 2);
+        h ^= (uint64_t)(uint32_t)k.sub + (h << 6) + (h >> 2);
         return (size_t)h;
     }
 };
@@ -79,9 +80,11 @@ struct DecodeTask {
 struct MapLayer {
     int id = 0;
     wstring name, root;
+    int type = 0; // 0=道路图, 1=混合图(卫星底图 + 道路叠加层)
     bool visible = true;
     double opacity = 1.0;
-    map<int, TileLevel> levels;
+    map<int, TileLevel> levels;        // 道路图瓦片 / 混合图卫星底图
+    map<int, TileLevel> overlayLevels; // 混合图道路叠加层（透明 PNG）
 };
 
 struct ViewBookmark {
@@ -151,6 +154,10 @@ int g_ctxX = 0, g_ctxY = 0;
 bool g_measureMode = false;
 bool g_areaMode = false;
 bool g_lastMeasureArea = false;
+bool g_gcjFix = true;            // WGS84 -> GCJ-02 坐标纠偏（高德/MapABC 瓦片）
+bool g_showBoundaries = true;    // 显示边界线
+bool g_parseToBoundary = false;  // 导入时标记为边界线
+vector<LineFeature> g_boundaries;
 bool g_stitchSelectMode = false;
 bool g_stitchDragging = false;
 bool g_stitchSelValid = false;
@@ -234,6 +241,8 @@ enum {
     ID_VIEW_GRID = 1106,
     ID_VIEW_LABELS = 1107,
     ID_VIEW_BG = 1108,
+    ID_VIEW_BOUNDARY = 1109,
+    ID_VIEW_GCJFIX = 1110,
     ID_LABEL_ADD = 1201,
     ID_LABEL_CLEAR = 1202,
     ID_CTX_ADD_LABEL = 1301,
@@ -245,6 +254,9 @@ enum {
     ID_BTN_LAYERS = 1011,
     ID_BTN_MEASURE = 1012,
     ID_SLIDER_Z = 1013,
+    ID_BTN_BOUNDARY = 1014,
+    ID_BTN_GCJFIX = 1015,
+    ID_FILE_IMPORT_BOUNDARY = 1016,
     ID_LAYER_TOGGLE_BASE = 2000,
     ID_LAYER_DELETE_BASE = 2100,
     ID_LAYER_CLEAR_ALL = 2200,
@@ -267,7 +279,8 @@ enum {
     ID_BOOKMARK_CLEAR = 1660,
     ID_HELP_KEYS = 1701,
     ID_HELP_ABOUT = 1702,
-    WM_APP_TILE_READY = WM_APP + 1
+    WM_APP_TILE_READY = WM_APP + 1,
+    WM_APP_AUTOLOAD = WM_APP + 2
 };
 
 // ================= 工具函数 =================
@@ -308,6 +321,66 @@ void WorldToLonLat(int z, double wx, double wy, double& lon, double& lat) {
     double n = ldexp(1.0, z);
     lon = wx / n * 360.0 - 180.0;
     lat = atan(sinh(PI * (1.0 - 2.0 * wy / n))) * 180.0 / PI;
+}
+
+// ================= WGS84 / GCJ-02 坐标纠偏 =================
+bool OutOfChina(double lon, double lat) {
+    return lon < 72.004 || lon > 137.8347 || lat < 0.8293 || lat > 55.8271;
+}
+
+double GcjTransformLat(double x, double y) {
+    double ret = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * sqrt(fabs(x));
+    ret += (20.0 * sin(6.0 * x * PI) + 20.0 * sin(2.0 * x * PI)) * 2.0 / 3.0;
+    ret += (20.0 * sin(y * PI) + 40.0 * sin(y / 3.0 * PI)) * 2.0 / 3.0;
+    ret += (160.0 * sin(y / 12.0 * PI) + 320.0 * sin(y * PI / 30.0)) * 2.0 / 3.0;
+    return ret;
+}
+
+double GcjTransformLon(double x, double y) {
+    double ret = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * sqrt(fabs(x));
+    ret += (20.0 * sin(6.0 * x * PI) + 20.0 * sin(2.0 * x * PI)) * 2.0 / 3.0;
+    ret += (20.0 * sin(x * PI) + 40.0 * sin(x / 3.0 * PI)) * 2.0 / 3.0;
+    ret += (150.0 * sin(x / 12.0 * PI) + 300.0 * sin(x / 30.0 * PI)) * 2.0 / 3.0;
+    return ret;
+}
+
+void Wgs84ToGcj02(double lon, double lat, double& glon, double& glat) {
+    if (OutOfChina(lon, lat)) { glon = lon; glat = lat; return; }
+    const double a = 6378245.0;
+    const double ee = 0.00669342162296594323;
+    double dLat = GcjTransformLat(lon - 105.0, lat - 35.0);
+    double dLon = GcjTransformLon(lon - 105.0, lat - 35.0);
+    double radLat = lat / 180.0 * PI;
+    double magic = sin(radLat);
+    magic = 1.0 - ee * magic * magic;
+    double sqrtMagic = sqrt(magic);
+    dLat = (dLat * 180.0) / ((a * (1.0 - ee)) / (magic * sqrtMagic) * PI);
+    dLon = (dLon * 180.0) / (a / sqrtMagic * cos(radLat) * PI);
+    glon = lon + dLon;
+    glat = lat + dLat;
+}
+
+void Gcj02ToWgs84(double glon, double glat, double& lon, double& lat) {
+    if (OutOfChina(glon, glat)) { lon = glon; lat = glat; return; }
+    double wlon = glon, wlat = glat;
+    for (int i = 0; i < 5; i++) {
+        double tlon, tlat;
+        Wgs84ToGcj02(wlon, wlat, tlon, tlat);
+        wlon += glon - tlon;
+        wlat += glat - tlat;
+    }
+    lon = wlon;
+    lat = wlat;
+}
+
+inline void ToDisplayLonLat(double lon, double lat, double& outLon, double& outLat) {
+    if (g_gcjFix) Wgs84ToGcj02(lon, lat, outLon, outLat);
+    else { outLon = lon; outLat = lat; }
+}
+
+inline void FromDisplayLonLat(double lon, double lat, double& outLon, double& outLat) {
+    if (g_gcjFix) Gcj02ToWgs84(lon, lat, outLon, outLat);
+    else { outLon = lon; outLat = lat; }
 }
 
 double HaversineDist(double lon1, double lat1, double lon2, double lat2) {
@@ -450,6 +523,7 @@ wstring BuildMeasureText() {
 }
 
 void AddPoint(double lon, double lat, const wstring& name, const wstring& desc, const wstring& source, bool manual) {
+    if (g_parseToBoundary) return;
     if (!isfinite(lon) || !isfinite(lat)) return;
     PtFeature p;
     p.lon = lon; p.lat = lat;
@@ -468,11 +542,24 @@ void AddLine(const vector<pair<double,double>>& coords, const wstring& name, con
     LineFeature l;
     l.coords = clean;
     l.name = name; l.desc = desc; l.source = source;
-    l.color = PALETTE[g_colorIdx++ % 8];
-    g_lines.push_back(l);
+    if (g_parseToBoundary) {
+        l.color = 0xFFFF5252;
+        g_boundaries.push_back(l);
+    } else {
+        l.color = PALETTE[g_colorIdx++ % 8];
+        g_lines.push_back(l);
+    }
 }
 
 void AddPoly(const vector<vector<pair<double,double>>>& rings, const wstring& name, const wstring& desc, const wstring& source) {
+    if (g_parseToBoundary) {
+        for (auto& ring : rings) {
+            vector<pair<double,double>> closed = ring;
+            if (closed.size() >= 2) closed.push_back(closed.front());
+            AddLine(closed, name, desc, source);
+        }
+        return;
+    }
     vector<vector<pair<double,double>>> clean;
     for (auto& r : rings) {
         vector<pair<double,double>> rr;
@@ -798,11 +885,17 @@ void StopWorkers() {
 }
 
 // ================= 图层管理 =================
+bool DirExistsW(const wstring& p) {
+    DWORD a = GetFileAttributesW(p.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
 vector<int> AvailableLevels() {
     vector<int> zs;
     for (auto& lay : g_layers) {
         if (!lay.visible) continue;
         for (auto& kv : lay.levels) zs.push_back(kv.first);
+        for (auto& kv : lay.overlayLevels) zs.push_back(kv.first);
     }
     sort(zs.begin(), zs.end());
     zs.erase(unique(zs.begin(), zs.end()), zs.end());
@@ -815,6 +908,8 @@ int TileCountAtLevel(int z) {
         if (!lay.visible) continue;
         auto it = lay.levels.find(z);
         if (it != lay.levels.end()) total += it->second.count;
+        auto oit = lay.overlayLevels.find(z);
+        if (oit != lay.overlayLevels.end()) total += oit->second.count;
     }
     return total;
 }
@@ -824,6 +919,7 @@ int TotalTileCount() {
     for (auto& lay : g_layers) {
         if (!lay.visible) continue;
         for (auto& kv : lay.levels) total += kv.second.count;
+        for (auto& kv : lay.overlayLevels) total += kv.second.count;
     }
     return total;
 }
@@ -833,23 +929,26 @@ bool GetLevelBounds(int z, int& minX, int& maxX, int& minY, int& maxY) {
     int64_t n = (int64_t)1 << z;
     for (auto& lay : g_layers) {
         if (!lay.visible) continue;
-        auto it = lay.levels.find(z);
-        if (it == lay.levels.end()) continue;
-        TileLevel& L = it->second;
-        int lminY, lmaxY;
-        if (g_tms) {
-            lminY = (int)(n - 1 - L.origMaxY);
-            lmaxY = (int)(n - 1 - L.origMinY);
-        } else {
-            lminY = L.origMinY;
-            lmaxY = L.origMaxY;
-        }
-        if (!any) {
-            minX = L.minX; maxX = L.maxX; minY = lminY; maxY = lmaxY;
-            any = true;
-        } else {
-            minX = min(minX, L.minX); maxX = max(maxX, L.maxX);
-            minY = min(minY, lminY); maxY = max(maxY, lmaxY);
+        for (int sub = 0; sub < 2; sub++) {
+            auto& mp = sub == 0 ? lay.levels : lay.overlayLevels;
+            auto it = mp.find(z);
+            if (it == mp.end()) continue;
+            TileLevel& L = it->second;
+            int lminY, lmaxY;
+            if (g_tms) {
+                lminY = (int)(n - 1 - L.origMaxY);
+                lmaxY = (int)(n - 1 - L.origMinY);
+            } else {
+                lminY = L.origMinY;
+                lmaxY = L.origMaxY;
+            }
+            if (!any) {
+                minX = L.minX; maxX = L.maxX; minY = lminY; maxY = lmaxY;
+                any = true;
+            } else {
+                minX = min(minX, L.minX); maxX = max(maxX, L.maxX);
+                minY = min(minY, lminY); maxY = max(maxY, lmaxY);
+            }
         }
     }
     return any;
@@ -860,9 +959,22 @@ bool AddTileLayer(const wstring& root, bool* addedFirst = nullptr) {
     lay.name = BaseNameOf(root);
     if (lay.name.empty()) lay.name = L"图层";
     lay.root = root;
-    vector<wstring> stack;
-    ScanDir(root, stack, lay.levels);
-    if (lay.levels.empty()) return false;
+    wstring satDir = root + L"\\satellite";
+    wstring ovDir = root + L"\\overlay";
+    if (DirExistsW(satDir) && DirExistsW(ovDir)) {
+        // 混合图：卫星底图 + 透明道路/标注叠加层
+        vector<wstring> stack;
+        ScanDir(satDir, stack, lay.levels);
+        stack.clear();
+        ScanDir(ovDir, stack, lay.overlayLevels);
+        if (lay.levels.empty() && lay.overlayLevels.empty()) return false;
+        lay.type = 1;
+    } else {
+        vector<wstring> stack;
+        ScanDir(root, stack, lay.levels);
+        if (lay.levels.empty()) return false;
+        lay.type = 0;
+    }
     lay.id = g_nextLayerId++;
     // 同名图层自动加序号
     for (auto& old : g_layers) {
@@ -921,8 +1033,11 @@ void FitToVectors() {
     if (!isfinite(minLon)) return;
     if (g_curZ < 0) g_curZ = 15;
     double wx0, wy0, wx1, wy1;
-    LonLatToWorld(minLon, maxLat, g_curZ, wx0, wy0);
-    LonLatToWorld(maxLon, minLat, g_curZ, wx1, wy1);
+    double dLon0, dLat0, dLon1, dLat1;
+    ToDisplayLonLat(minLon, maxLat, dLon0, dLat0);
+    ToDisplayLonLat(maxLon, minLat, dLon1, dLat1);
+    LonLatToWorld(dLon0, dLat0, g_curZ, wx0, wy0);
+    LonLatToWorld(dLon1, dLat1, g_curZ, wx1, wy1);
     double spanX = max(wx1 - wx0, 1e-7);
     double spanY = max(wy1 - wy0, 1e-7);
     g_camX = (wx0 + wx1) / 2.0;
@@ -953,16 +1068,19 @@ bool HasTileNear(int z, double wx, double wy) {
     int64_t n = (int64_t)1 << z;
     for (auto& lay : g_layers) {
         if (!lay.visible) continue;
-        auto it = lay.levels.find(z);
-        if (it == lay.levels.end()) continue;
-        TileLevel& L = it->second;
-        for (int dx = -1; dx <= 1; dx++) {
-            for (int dy = -1; dy <= 1; dy++) {
-                int tx = cx + dx, ty = cy + dy;
-                if (tx < 0 || ty < 0 || tx >= n || ty >= n) continue;
-                int origY = g_tms ? (int)(n - 1 - ty) : ty;
-                uint64_t tk = ((uint64_t)tx << 32) | (uint32_t)origY;
-                if (L.tiles.find(tk) != L.tiles.end()) return true;
+        for (int sub = 0; sub < 2; sub++) {
+            auto& mp = sub == 0 ? lay.levels : lay.overlayLevels;
+            auto it = mp.find(z);
+            if (it == mp.end()) continue;
+            TileLevel& L = it->second;
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dy = -1; dy <= 1; dy++) {
+                    int tx = cx + dx, ty = cy + dy;
+                    if (tx < 0 || ty < 0 || tx >= n || ty >= n) continue;
+                    int origY = g_tms ? (int)(n - 1 - ty) : ty;
+                    uint64_t tk = ((uint64_t)tx << 32) | (uint32_t)origY;
+                    if (L.tiles.find(tk) != L.tiles.end()) return true;
+                }
             }
         }
     }
@@ -1069,24 +1187,27 @@ void PrefetchLevel(int z, double wx, double wy) {
     uint64_t gen = g_cacheGen;
     for (auto& lay : g_layers) {
         if (!lay.visible) continue;
-        auto lit = lay.levels.find(z);
-        if (lit == lay.levels.end()) continue;
-        TileLevel& L = lit->second;
-        for (int dx = -1; dx <= 1; dx++) {
-            for (int dy = -1; dy <= 1; dy++) {
-                int tx = cx + dx, ty = cy + dy;
-                if (tx < 0 || ty < 0 || tx >= n || ty >= n) continue;
-                int origY = g_tms ? (int)(n - 1 - ty) : ty;
-                uint64_t tk = ((uint64_t)tx << 32) | (uint32_t)origY;
-                auto fit = L.tiles.find(tk);
-                if (fit == L.tiles.end()) continue;
-                CacheKey ck{lay.id, z, tx, origY};
-                if (g_cache.find(ck) != g_cache.end()) continue;
-                CacheItem item;
-                item.last = g_frameSeq;
-                item.state = TILE_LOADING;
-                g_cache.emplace(ck, item);
-                EnqueueDecode(ck, fit->second, gen);
+        for (int sub = 0; sub < 2; sub++) {
+            auto& mp = sub == 0 ? lay.levels : lay.overlayLevels;
+            auto lit = mp.find(z);
+            if (lit == mp.end()) continue;
+            TileLevel& L = lit->second;
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dy = -1; dy <= 1; dy++) {
+                    int tx = cx + dx, ty = cy + dy;
+                    if (tx < 0 || ty < 0 || tx >= n || ty >= n) continue;
+                    int origY = g_tms ? (int)(n - 1 - ty) : ty;
+                    uint64_t tk = ((uint64_t)tx << 32) | (uint32_t)origY;
+                    auto fit = L.tiles.find(tk);
+                    if (fit == L.tiles.end()) continue;
+                    CacheKey ck{lay.id, z, tx, origY, sub};
+                    if (g_cache.find(ck) != g_cache.end()) continue;
+                    CacheItem item;
+                    item.last = g_frameSeq;
+                    item.state = TILE_LOADING;
+                    g_cache.emplace(ck, item);
+                    EnqueueDecode(ck, fit->second, gen);
+                }
             }
         }
     }
@@ -1153,7 +1274,8 @@ void DrawTiles(Graphics& g, int mapH) {
     if (g_curZ < 0) return;
     vector<MapLayer*> vis;
     for (auto& lay : g_layers) {
-        if (lay.visible && lay.levels.find(g_curZ) != lay.levels.end())
+        if (lay.visible && (lay.levels.find(g_curZ) != lay.levels.end() ||
+                            lay.overlayLevels.find(g_curZ) != lay.overlayLevels.end()))
             vis.push_back(&lay);
     }
     if (vis.empty() && !g_grid) return;
@@ -1177,7 +1299,6 @@ void DrawTiles(Graphics& g, int mapH) {
     EnterCriticalSection(&g_cacheCS);
     uint64_t gen = g_cacheGen;
     for (MapLayer* lay : vis) {
-        TileLevel& L = lay->levels[g_curZ];
         bool useAlpha = lay->opacity < 0.999;
         ImageAttributes imgAttr;
         if (useAlpha) {
@@ -1186,43 +1307,49 @@ void DrawTiles(Graphics& g, int mapH) {
             cm.m[3][3] = (float)lay->opacity;
             imgAttr.SetColorMatrix(&cm);
         }
-        for (int tx = tx0; tx <= tx1; tx++) {
-            for (int ty = ty0; ty <= ty1; ty++) {
-                int origY = g_tms ? (int)(ntiles - 1 - ty) : ty;
-                uint64_t tk = ((uint64_t)tx << 32) | (uint32_t)origY;
-                auto fit = L.tiles.find(tk);
-                if (fit == L.tiles.end()) continue;
-                // 用整数像素边界绘制，相邻瓦片共享同一条边，消除缩放/平移时的缝隙
-                int l = (int)lround((tx - camX) * scale + W / 2.0);
-                int t = (int)lround((ty - camY) * scale + H / 2.0);
-                int r = (int)lround((tx + 1 - camX) * scale + W / 2.0);
-                int b = (int)lround((ty + 1 - camY) * scale + H / 2.0);
-                CacheKey ck{lay->id, g_curZ, tx, origY};
-                auto cit = g_cache.find(ck);
-                if (cit == g_cache.end()) {
-                    CacheItem item;
-                    item.last = g_frameSeq;
-                    item.state = TILE_LOADING;
-                    auto ins = g_cache.emplace(ck, item);
-                    cit = ins.first;
-                    EnqueueDecode(ck, fit->second, gen);
-                } else {
-                    cit->second.last = g_frameSeq;
-                }
-                if (cit->second.state == TILE_READY && cit->second.bmp) {
-                    if (useAlpha) {
-                        Bitmap* bmp = cit->second.bmp;
-                        g.DrawImage(bmp, Rect(l, t, r - l, b - t),
-                            0, 0, bmp->GetWidth(), bmp->GetHeight(), UnitPixel, &imgAttr);
+        auto drawTileSet = [&](TileLevel& L, int sub) {
+            for (int tx = tx0; tx <= tx1; tx++) {
+                for (int ty = ty0; ty <= ty1; ty++) {
+                    int origY = g_tms ? (int)(ntiles - 1 - ty) : ty;
+                    uint64_t tk = ((uint64_t)tx << 32) | (uint32_t)origY;
+                    auto fit = L.tiles.find(tk);
+                    if (fit == L.tiles.end()) continue;
+                    // 用整数像素边界绘制，相邻瓦片共享同一条边，消除缩放/平移时的缝隙
+                    int l = (int)lround((tx - camX) * scale + W / 2.0);
+                    int t = (int)lround((ty - camY) * scale + H / 2.0);
+                    int r = (int)lround((tx + 1 - camX) * scale + W / 2.0);
+                    int b = (int)lround((ty + 1 - camY) * scale + H / 2.0);
+                    CacheKey ck{lay->id, g_curZ, tx, origY, sub};
+                    auto cit = g_cache.find(ck);
+                    if (cit == g_cache.end()) {
+                        CacheItem item;
+                        item.last = g_frameSeq;
+                        item.state = TILE_LOADING;
+                        auto ins = g_cache.emplace(ck, item);
+                        cit = ins.first;
+                        EnqueueDecode(ck, fit->second, gen);
                     } else {
-                        g.DrawImage(cit->second.bmp, Rect(l, t, r - l, b - t));
+                        cit->second.last = g_frameSeq;
+                    }
+                    if (cit->second.state == TILE_READY && cit->second.bmp) {
+                        if (useAlpha) {
+                            Bitmap* bmp = cit->second.bmp;
+                            g.DrawImage(bmp, Rect(l, t, r - l, b - t),
+                                0, 0, bmp->GetWidth(), bmp->GetHeight(), UnitPixel, &imgAttr);
+                        } else {
+                            g.DrawImage(cit->second.bmp, Rect(l, t, r - l, b - t));
+                        }
+                    }
+                    if (g_cache.size() > CACHE_MAX_ENTRIES || g_cacheBytes > CACHE_BUDGET_BYTES) {
+                        PruneCache(true);
                     }
                 }
-                if (g_cache.size() > CACHE_MAX_ENTRIES || g_cacheBytes > CACHE_BUDGET_BYTES) {
-                    PruneCache(true);
-                }
             }
-        }
+        };
+        auto bit = lay->levels.find(g_curZ);
+        if (bit != lay->levels.end()) drawTileSet(bit->second, 0);
+        auto oit = lay->overlayLevels.find(g_curZ);
+        if (oit != lay->overlayLevels.end()) drawTileSet(oit->second, 1);
     }
     if (g_grid) {
         Pen gp(Color(90, 120, 180, 255), 1.0f);
@@ -1247,8 +1374,9 @@ void DrawFeatures(Graphics& g, int mapH) {
     int z = g_curZ;
 
     auto project = [&](double lon, double lat, float& sx, float& sy) {
-        double wx, wy;
-        LonLatToWorld(lon, lat, z, wx, wy);
+        double wx, wy, dlon, dlat;
+        ToDisplayLonLat(lon, lat, dlon, dlat);
+        LonLatToWorld(dlon, dlat, z, wx, wy);
         sx = (float)((wx - camX) * scale + W / 2.0);
         sy = (float)((wy - camY) * scale + H / 2.0);
     };
@@ -1279,6 +1407,22 @@ void DrawFeatures(Graphics& g, int mapH) {
                 Pen p(Color(255, (poly.color >> 16) & 255, (poly.color >> 8) & 255, poly.color & 255), 2.0f);
                 g.DrawPolygon(&p, pts.data(), (INT)pts.size());
             }
+        }
+    }
+
+    if (g_showBoundaries) {
+        for (auto& line : g_boundaries) {
+            if (line.coords.size() < 2) continue;
+            vector<PointF> pts;
+            pts.reserve(line.coords.size());
+            for (auto& c : line.coords) {
+                float sx, sy; project(c.first, c.second, sx, sy);
+                pts.push_back(PointF(sx, sy));
+            }
+            Pen shadow(Color(180, 0, 0, 0), 5.5f);
+            g.DrawLines(&shadow, pts.data(), (INT)pts.size());
+            Pen bp(Color(255, 255, 82, 82), 3.0f);
+            g.DrawLines(&bp, pts.data(), (INT)pts.size());
         }
     }
 
@@ -1313,8 +1457,9 @@ void DrawMeasure(Graphics& g, int mapH) {
     double scale = g_scale, camX = g_camX, camY = g_camY;
     int z = g_curZ;
     auto project = [&](double lon, double lat, float& sx, float& sy) {
-        double wx, wy;
-        LonLatToWorld(lon, lat, z, wx, wy);
+        double wx, wy, dlon, dlat;
+        ToDisplayLonLat(lon, lat, dlon, dlat);
+        LonLatToWorld(dlon, dlat, z, wx, wy);
         sx = (float)((wx - camX) * scale + W / 2.0);
         sy = (float)((wy - camY) * scale + H / 2.0);
     };
@@ -1375,7 +1520,9 @@ void LayoutToolbar() {
     add(ID_BTN_ADD_LAYER, L"添加图层", 502, 74);
     add(ID_BTN_LAYERS, L"图层", 582, 52);
     add(ID_BTN_MEASURE, g_areaMode ? L"测面中" : (g_measureMode ? L"测距中" : L"测距"), 640, 58);
-    add(ID_BTN_SAVE, L"保存", 704, 58);
+    add(ID_BTN_BOUNDARY, L"边界", 704, 56);
+    add(ID_BTN_GCJFIX, L"纠偏", 766, 56);
+    add(ID_BTN_SAVE, L"保存", 828, 58);
 }
 
 bool TbButtonContains(int id, int px, int py) {
@@ -1505,7 +1652,9 @@ void DrawToolbar(HDC hdc) {
 
     // ===== 按钮 =====
     for (auto& it : g_tbItems) {
-        bool active = (it.id == ID_BTN_MEASURE && (g_measureMode || g_areaMode));
+        bool active = (it.id == ID_BTN_MEASURE && (g_measureMode || g_areaMode)) ||
+                      (it.id == ID_BTN_BOUNDARY && g_showBoundaries) ||
+                      (it.id == ID_BTN_GCJFIX && g_gcjFix);
         bool hover = (g_tbHover == it.id);
         bool pressed = (g_tbPressed == it.id);
         bool isSave = (it.id == ID_BTN_SAVE);
@@ -1530,7 +1679,7 @@ void DrawToolbar(HDC hdc) {
         drawText(it.label, it.x, 7, it.x + it.w, 35, RGB(240, 246, 252), DT_CENTER);
     }
 
-    if (g_clientW > 980) {
+    if (g_clientW > 1160) {
         int vis = 0;
         for (auto& lay : g_layers) if (lay.visible) vis++;
         wchar_t info[160];
@@ -1575,8 +1724,9 @@ void DrawTextOverlays(HDC hdc, int mapTop, int mapH, bool includeStatus) {
     double scale = g_scale, camX = g_camX, camY = g_camY;
     int z = g_curZ;
     auto project = [&](double lon, double lat, float& sx, float& sy) {
-        double wx, wy;
-        LonLatToWorld(lon, lat, z, wx, wy);
+        double wx, wy, dlon, dlat;
+        ToDisplayLonLat(lon, lat, dlon, dlat);
+        LonLatToWorld(dlon, dlat, z, wx, wy);
         sx = (float)((wx - camX) * scale + W / 2.0);
         sy = (float)((wy - camY) * scale + H / 2.0 + mapTop);
     };
@@ -1913,8 +2063,9 @@ void RefreshLandmarkList(HWND hDlg, LandmarkDlgData& data) {
 bool LocateLandmark(HWND hwnd, int idx) {
     if (idx < 0 || idx >= (int)g_points.size()) return false;
     if (g_curZ < 0) g_curZ = 15;
-    double wx, wy;
-    LonLatToWorld(g_points[idx].lon, g_points[idx].lat, g_curZ, wx, wy);
+    double wx, wy, dlon, dlat;
+    ToDisplayLonLat(g_points[idx].lon, g_points[idx].lat, dlon, dlat);
+    LonLatToWorld(dlon, dlat, g_curZ, wx, wy);
     g_camX = wx;
     g_camY = wy;
     if (g_scale < 16 || g_scale > 2048) g_scale = 256;
@@ -2488,10 +2639,13 @@ void ExportStitchPng(HWND hwnd) {
     for (size_t k = 0; k < dd.layerIndices.size(); k++) {
         if (!dd.layerSel[k]) continue;
         MapLayer& lay = g_layers[dd.layerIndices[k]];
-        auto lit = lay.levels.find(z);
-        if (lit == lay.levels.end()) continue;
-        anyLayerHasLevel = true;
-        if (firstTile.empty() && !lit->second.tiles.empty()) firstTile = lit->second.tiles.begin()->second;
+        for (int sub = 0; sub < 2; sub++) {
+            auto& mp = sub == 0 ? lay.levels : lay.overlayLevels;
+            auto lit = mp.find(z);
+            if (lit == mp.end()) continue;
+            anyLayerHasLevel = true;
+            if (firstTile.empty() && !lit->second.tiles.empty()) firstTile = lit->second.tiles.begin()->second;
+        }
     }
     if (!anyLayerHasLevel) {
         MessageBoxW(hwnd, L"所选图层在该级别没有瓦片", L"提示", MB_OK);
@@ -2527,9 +2681,6 @@ void ExportStitchPng(HWND hwnd) {
     for (size_t k = 0; k < dd.layerIndices.size(); k++) {
         if (!dd.layerSel[k]) continue;
         MapLayer& lay = g_layers[dd.layerIndices[k]];
-        auto lit = lay.levels.find(z);
-        if (lit == lay.levels.end()) continue;
-        TileLevel& L = lit->second;
         bool useAlpha = lay.opacity < 0.999;
         ImageAttributes ia;
         if (useAlpha) {
@@ -2538,20 +2689,26 @@ void ExportStitchPng(HWND hwnd) {
             cm.m[3][3] = (float)lay.opacity;
             ia.SetColorMatrix(&cm);
         }
-        for (auto& kv : L.tiles) {
-            int tx = (int)(kv.first >> 32);
-            int origY = (int)(kv.first & 0xffffffffu);
-            int dispY = g_tms ? (int)(n - 1 - origY) : origY;
-            int dx = (tx - minX) * tileSize;
-            int dy = (dispY - minY) * tileSize;
-            Bitmap* bmp = new Bitmap(kv.second.c_str());
-            if (bmp->GetLastStatus() == Ok && bmp->GetWidth() > 0) {
-                if (useAlpha)
-                    cg.DrawImage(bmp, Rect(dx, dy, tileSize, tileSize), 0, 0, bmp->GetWidth(), bmp->GetHeight(), UnitPixel, &ia);
-                else
-                    cg.DrawImage(bmp, Rect(dx, dy, tileSize, tileSize));
+        for (int sub = 0; sub < 2; sub++) {
+            auto& mp = sub == 0 ? lay.levels : lay.overlayLevels;
+            auto lit = mp.find(z);
+            if (lit == mp.end()) continue;
+            TileLevel& L = lit->second;
+            for (auto& kv : L.tiles) {
+                int tx = (int)(kv.first >> 32);
+                int origY = (int)(kv.first & 0xffffffffu);
+                int dispY = g_tms ? (int)(n - 1 - origY) : origY;
+                int dx = (tx - minX) * tileSize;
+                int dy = (dispY - minY) * tileSize;
+                Bitmap* bmp = new Bitmap(kv.second.c_str());
+                if (bmp->GetLastStatus() == Ok && bmp->GetWidth() > 0) {
+                    if (useAlpha)
+                        cg.DrawImage(bmp, Rect(dx, dy, tileSize, tileSize), 0, 0, bmp->GetWidth(), bmp->GetHeight(), UnitPixel, &ia);
+                    else
+                        cg.DrawImage(bmp, Rect(dx, dy, tileSize, tileSize));
+                }
+                delete bmp;
             }
-            delete bmp;
         }
     }
     if (dd.includeGrid) {
@@ -2631,8 +2788,9 @@ int FindPointAtScreen(int sx, int sy) {
     int best = -1;
     double bestD2 = 12.0 * 12.0;
     for (int i = 0; i < (int)g_points.size(); i++) {
-        double wx, wy;
-        LonLatToWorld(g_points[i].lon, g_points[i].lat, z, wx, wy);
+        double wx, wy, dlon, dlat;
+        ToDisplayLonLat(g_points[i].lon, g_points[i].lat, dlon, dlat);
+        LonLatToWorld(dlon, dlat, z, wx, wy);
         double px = (wx - camX) * scale + g_clientW / 2.0;
         double py = (wy - camY) * scale + mapH / 2.0;
         double dx = px - sx, dy = py - sy;
@@ -2650,8 +2808,9 @@ int FindMeasureNodeAt(int sx, int sy) {
     int best = -1;
     double bestD2 = 10.0 * 10.0;
     for (int i = 0; i < (int)g_measurePts.size(); i++) {
-        double wx, wy;
-        LonLatToWorld(g_measurePts[i].first, g_measurePts[i].second, z, wx, wy);
+        double wx, wy, dlon, dlat;
+        ToDisplayLonLat(g_measurePts[i].first, g_measurePts[i].second, dlon, dlat);
+        LonLatToWorld(dlon, dlat, z, wx, wy);
         double px = (wx - camX) * scale + g_clientW / 2.0;
         double py = (wy - camY) * scale + mapH / 2.0;
         double dx = px - sx, dy = py - sy;
@@ -2677,6 +2836,8 @@ void UpdateMenuChecks(HWND hwnd) {
     CheckMenuItem(hMenu, ID_VIEW_GRID, MF_BYCOMMAND | (g_grid ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(hMenu, ID_VIEW_LABELS, MF_BYCOMMAND | (g_showLabels ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(hMenu, ID_VIEW_BG, MF_BYCOMMAND | (g_darkBg ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(hMenu, ID_VIEW_BOUNDARY, MF_BYCOMMAND | (g_showBoundaries ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(hMenu, ID_VIEW_GCJFIX, MF_BYCOMMAND | (g_gcjFix ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(hMenu, ID_LABEL_ADD, MF_BYCOMMAND | (g_addMode ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(hMenu, ID_TOOL_MEASURE, MF_BYCOMMAND | (g_measureMode ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(hMenu, ID_TOOL_AREA, MF_BYCOMMAND | (g_areaMode ? MF_CHECKED : MF_UNCHECKED));
@@ -2688,6 +2849,7 @@ void UpdateMenuChecks(HWND hwnd) {
 int LayerTileCount(const MapLayer& lay) {
     int n = 0;
     for (auto& kv : lay.levels) n += kv.second.count;
+    for (auto& kv : lay.overlayLevels) n += kv.second.count;
     return n;
 }
 
@@ -2720,7 +2882,8 @@ void ShowLayerMenu(HWND hwnd) {
     } else {
         for (int i = 0; i < (int)g_layers.size(); i++) {
             MapLayer& lay = g_layers[i];
-            wstring label = lay.name + L"  (" + to_wstring(LayerTileCount(lay)) + L"张)";
+            wstring label = lay.name + (lay.type == 1 ? L" [混合]" : L"") +
+                L"  (" + to_wstring(LayerTileCount(lay)) + L"张)";
             AppendMenuW(h, MF_STRING | (lay.visible ? MF_CHECKED : MF_UNCHECKED),
                 ID_LAYER_TOGGLE_BASE + i, label.c_str());
         }
@@ -2941,6 +3104,166 @@ void ImportDroppedFiles(HWND hwnd, HDROP hDrop) {
     }
 }
 
+void ImportBoundaryFiles(HWND hwnd) {
+    auto files = OpenVectorFiles(hwnd);
+    if (files.empty()) return;
+    size_t before = g_boundaries.size();
+    g_parseToBoundary = true;
+    for (auto& f : files) {
+        vector<BYTE> bytes = ReadAllBytes(f);
+        if (bytes.empty()) continue;
+        wstring text = BytesToWString(bytes);
+        wstring ext = GetExtLower(f);
+        if (ext == L".kml") ParseKml(text);
+        else if (ext == L".gpx") ParseGpx(text);
+    }
+    g_parseToBoundary = false;
+    if (g_boundaries.size() > before) {
+        g_showBoundaries = true;
+        UpdateMenuChecks(hwnd);
+        g_needRender = true;
+        InvalidateRect(hwnd, NULL, FALSE);
+    } else {
+        MessageBoxW(hwnd, L"没有导入到边界线", L"提示", MB_OK);
+    }
+}
+
+// ================= 配置文件自动加载（mapviewer.ini） =================
+wstring TrimW(const wstring& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && iswspace(s[a])) a++;
+    while (b > a && iswspace(s[b - 1])) b--;
+    return s.substr(a, b - a);
+}
+
+wstring LowerW(wstring s) {
+    for (auto& c : s) c = (wchar_t)towlower(c);
+    return s;
+}
+
+bool ConfigBool(const wstring& v, bool defVal) {
+    wstring s = LowerW(TrimW(v));
+    if (s.empty()) return defVal;
+    if (s == L"1" || s == L"true" || s == L"yes" || s == L"on") return true;
+    if (s == L"0" || s == L"false" || s == L"no" || s == L"off") return false;
+    return defVal;
+}
+
+bool IsAbsPathW(const wstring& p) {
+    if (p.size() >= 2 && p[1] == L':') return true;
+    if (p.size() >= 2 && (p[0] == L'\\' || p[0] == L'/') && (p[1] == L'\\' || p[1] == L'/')) return true;
+    if (!p.empty() && (p[0] == L'\\' || p[0] == L'/')) return true;
+    return false;
+}
+
+wstring ResolveConfigPath(const wstring& raw) {
+    wstring p = TrimW(raw);
+    for (auto& c : p) if (c == L'/') c = L'\\';
+    if (IsAbsPathW(p)) return p;
+    return GetExeDir() + L"\\" + p;
+}
+
+void LoadConfigAndAutoOpen() {
+    wstring iniPath = GetExeDir() + L"\\mapviewer.ini";
+    if (GetFileAttributesW(iniPath.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    vector<BYTE> bytes = ReadAllBytes(iniPath);
+    if (bytes.empty()) return;
+    wstring text = BytesToWString(bytes);
+    map<wstring, wstring> general;
+    map<int, wstring> layerPaths;
+    map<int, wstring> boundaryPaths;
+    wstring section;
+    int autoKey = 0;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t nl = text.find(L'\n', pos);
+        wstring line = (nl == wstring::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
+        pos = (nl == wstring::npos) ? text.size() + 1 : nl + 1;
+        line = TrimW(line);
+        if (line.empty() || line[0] == L'#' || line[0] == L';') continue;
+        if (line.front() == L'[' && line.back() == L']') {
+            section = LowerW(TrimW(line.substr(1, line.size() - 2)));
+            continue;
+        }
+        size_t eq = line.find(L'=');
+        if (eq == wstring::npos) continue;
+        wstring key = LowerW(TrimW(line.substr(0, eq)));
+        wstring val = TrimW(line.substr(eq + 1));
+        if (section == L"general") {
+            general[key] = val;
+        } else if (section == L"layers") {
+            int k = _wtoi(key.c_str());
+            if (k <= 0) k = ++autoKey;
+            layerPaths[k] = val;
+        } else if (section == L"boundaries") {
+            int k = _wtoi(key.c_str());
+            if (k <= 0) k = ++autoKey;
+            boundaryPaths[k] = val;
+        }
+    }
+    if (general.count(L"autoload") && !ConfigBool(general[L"autoload"], true)) return;
+
+    auto getBool = [&](const wchar_t* key, bool defVal) {
+        auto it = general.find(key);
+        return it == general.end() ? defVal : ConfigBool(it->second, defVal);
+    };
+    if (general.count(L"gcjfix")) g_gcjFix = getBool(L"gcjfix", g_gcjFix);
+    if (general.count(L"showboundaries")) g_showBoundaries = getBool(L"showboundaries", g_showBoundaries);
+    if (general.count(L"showlabels")) g_showLabels = getBool(L"showlabels", g_showLabels);
+    if (general.count(L"alwayslabels")) g_alwaysLabels = getBool(L"alwayslabels", g_alwaysLabels);
+    if (general.count(L"showlines")) g_showLines = getBool(L"showlines", g_showLines);
+    if (general.count(L"showgrid")) g_grid = getBool(L"showgrid", g_grid);
+    if (general.count(L"autoswitch")) g_autoSwitch = getBool(L"autoswitch", g_autoSwitch);
+    if (general.count(L"tms")) g_tms = getBool(L"tms", g_tms);
+    if (general.count(L"darkbackground")) g_darkBg = getBool(L"darkbackground", g_darkBg);
+    if (general.count(L"measureunit")) g_measureUnit = _wtoi(general[L"measureunit"].c_str());
+
+    for (auto& kv : layerPaths) {
+        wstring v = kv.second;
+        size_t bar = v.find(L'|');
+        if (bar != wstring::npos) v = v.substr(0, bar);
+        wstring path = ResolveConfigPath(v);
+        AddTileLayer(path);
+    }
+    g_parseToBoundary = true;
+    for (auto& kv : boundaryPaths) {
+        wstring path = ResolveConfigPath(kv.second);
+        vector<BYTE> b = ReadAllBytes(path);
+        if (b.empty()) continue;
+        wstring t = BytesToWString(b);
+        wstring ext = GetExtLower(path);
+        if (ext == L".kml") ParseKml(t);
+        else if (ext == L".gpx") ParseGpx(t);
+    }
+    g_parseToBoundary = false;
+
+    vector<int> zs = AvailableLevels();
+    if (!zs.empty()) {
+        int initialZ = zs.front();
+        auto lit = general.find(L"level");
+        if (lit != general.end()) {
+            wstring lv = LowerW(TrimW(lit->second));
+            if (lv != L"auto" && lv != L"min" && !lv.empty() && lv != L"max") {
+                int want = _wtoi(lv.c_str());
+                if (std::find(zs.begin(), zs.end(), want) != zs.end()) initialZ = want;
+            } else if (lv == L"max") {
+                initialZ = zs.back();
+            }
+        }
+        g_curZ = initialZ;
+        ResetView();
+        RefreshZoomSlider();
+    } else if (!g_points.empty() || !g_lines.empty() || !g_polys.empty()) {
+        g_curZ = 15;
+        FitToVectors();
+        RefreshZoomSlider();
+    }
+    UpdateMenuChecks(g_hwnd);
+    g_needRender = true;
+    g_needOverlay = true;
+    if (g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
+}
+
 // ================= 窗口过程 =================
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
@@ -2949,6 +3272,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         HMENU hFile = CreatePopupMenu();
         AppendMenuW(hFile, MF_STRING, ID_FILE_OPEN_TILES, L"打开/添加瓦片文件夹(&T)...");
         AppendMenuW(hFile, MF_STRING, ID_FILE_IMPORT_VEC, L"导入 KML/GPX(&I)...");
+        AppendMenuW(hFile, MF_STRING, ID_FILE_IMPORT_BOUNDARY, L"导入边界线 KML(&B)...");
         AppendMenuW(hFile, MF_STRING, ID_FILE_SAVE, L"保存(&S)...");
         AppendMenuW(hFile, MF_SEPARATOR, 0, NULL);
         AppendMenuW(hFile, MF_STRING, ID_FILE_EXPORT_KML, L"导出 KML(&K)...");
@@ -2974,6 +3298,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         AppendMenuW(hView, MF_STRING, ID_VIEW_GRID, L"显示瓦片网格(&G)");
         AppendMenuW(hView, MF_STRING, ID_VIEW_LABELS, L"显示标签(&L)");
         AppendMenuW(hView, MF_STRING, ID_VIEW_BG, L"深色背景(&B)");
+        AppendMenuW(hView, MF_STRING, ID_VIEW_BOUNDARY, L"显示边界线(&D)");
+        AppendMenuW(hView, MF_STRING, ID_VIEW_GCJFIX, L"坐标纠偏 WGS84→GCJ-02(&C)");
         AppendMenuW(hView, MF_SEPARATOR, 0, NULL);
         AppendMenuW(hView, MF_STRING, ID_VIEW_LANDMARKS, L"地标列表/搜索(&L)...\tCtrl+L");
         AppendMenuW(hView, MF_STRING, ID_VIEW_FULLSCREEN, L"全屏(&F)\tF11");
@@ -3028,6 +3354,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         InterlockedExchange(&g_readyFlag, 0);
         g_needRender = true;
         InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    }
+    case WM_APP_AUTOLOAD: {
+        LoadConfigAndAutoOpen();
         return 0;
     }
     case WM_INITMENUPOPUP: {
@@ -3184,8 +3514,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (g_dragNodeIdx < (int)g_measurePts.size() && g_curZ >= 0) {
                 double wx = g_camX + (x - g_clientW / 2.0) / g_scale;
                 double wy = g_camY + (my - mapH / 2.0) / g_scale;
-                double lon, lat;
-                WorldToLonLat(g_curZ, wx, wy, lon, lat);
+                double dlon, dlat, lon, lat;
+                WorldToLonLat(g_curZ, wx, wy, dlon, dlat);
+                FromDisplayLonLat(dlon, dlat, lon, lat);
                 if (isfinite(lon) && isfinite(lat)) {
                     g_measurePts[g_dragNodeIdx] = {lon, lat};
                     g_needRender = true;
@@ -3200,7 +3531,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (inMap && g_curZ >= 0) {
             double wx = g_camX + (x - g_clientW / 2.0) / g_scale;
             double wy = g_camY + (my - mapH / 2.0) / g_scale;
-            WorldToLonLat(g_curZ, wx, wy, g_mouseLon, g_mouseLat);
+            double dlon, dlat;
+            WorldToLonLat(g_curZ, wx, wy, dlon, dlat);
+            FromDisplayLonLat(dlon, dlat, g_mouseLon, g_mouseLat);
             g_mouseInMap = true;
             if (!g_mouseTracking) {
                 TRACKMOUSEEVENT tme = {};
@@ -3284,8 +3617,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (g_measureMode || g_areaMode) {
                     double wx = g_camX + (x - g_clientW / 2.0) / g_scale;
                     double wy = g_camY + (my - mapH / 2.0) / g_scale;
-                    double lon, lat;
-                    WorldToLonLat(g_curZ, wx, wy, lon, lat);
+                    double dlon, dlat, lon, lat;
+                    WorldToLonLat(g_curZ, wx, wy, dlon, dlat);
+                    FromDisplayLonLat(dlon, dlat, lon, lat);
                     if (isfinite(lon) && isfinite(lat)) {
                         g_measurePts.push_back({lon, lat});
                         g_needRender = true;
@@ -3296,8 +3630,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (ShowInputDialog(hwnd, dd)) {
                         double wx = g_camX + (x - g_clientW / 2.0) / g_scale;
                         double wy = g_camY + (my - mapH / 2.0) / g_scale;
-                        double lon, lat;
-                        WorldToLonLat(g_curZ, wx, wy, lon, lat);
+                        double dlon, dlat, lon, lat;
+                        WorldToLonLat(g_curZ, wx, wy, dlon, dlat);
+                        FromDisplayLonLat(dlon, dlat, lon, lat);
                         PushUndo();
                         AddPoint(lon, lat, dd.name, dd.desc, L"手动", true);
                         g_needRender = true;
@@ -3365,8 +3700,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (ShowInputDialog(hwnd, dd)) {
                 double wx = g_camX + (g_ctxX - g_clientW / 2.0) / g_scale;
                 double wy = g_camY + (g_ctxY - mapH / 2.0) / g_scale;
-                double lon, lat;
-                WorldToLonLat(g_curZ, wx, wy, lon, lat);
+                double dlon, dlat, lon, lat;
+                WorldToLonLat(g_curZ, wx, wy, dlon, dlat);
+                FromDisplayLonLat(dlon, dlat, lon, lat);
                 PushUndo();
                 AddPoint(lon, lat, dd.name, dd.desc, L"手动", true);
                 g_needRender = true;
@@ -3451,6 +3787,27 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
         case ID_BTN_LAYERS:
             ShowLayerMenu(hwnd);
+            break;
+        case ID_FILE_IMPORT_BOUNDARY:
+            ImportBoundaryFiles(hwnd);
+            break;
+        case ID_VIEW_BOUNDARY:
+        case ID_BTN_BOUNDARY:
+            if (id == ID_BTN_BOUNDARY && g_boundaries.empty()) {
+                ImportBoundaryFiles(hwnd);
+                break;
+            }
+            g_showBoundaries = !g_showBoundaries;
+            UpdateMenuChecks(hwnd);
+            g_needRender = true;
+            InvalidateRect(hwnd, NULL, FALSE);
+            break;
+        case ID_VIEW_GCJFIX:
+        case ID_BTN_GCJFIX:
+            g_gcjFix = !g_gcjFix;
+            UpdateMenuChecks(hwnd);
+            g_needRender = true;
+            InvalidateRect(hwnd, NULL, FALSE);
             break;
         case ID_FILE_IMPORT_VEC: {
             auto files = OpenVectorFiles(hwnd);
@@ -3696,6 +4053,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nShow) {
     ShowWindow(g_hwnd, nShow);
     UpdateWindow(g_hwnd);
     SetFocus(g_hwnd);
+    PostMessageW(g_hwnd, WM_APP_AUTOLOAD, 0, 0);
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {

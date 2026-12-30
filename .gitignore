@@ -6,3 +6,10 @@
 *.exe
 *.log
 autosave.gpx
+
+# local config & real map/boundary data (do not commit real geographic data)
+/mapviewer.ini
+/data/
+*.kml
+*.gpx
+*.7z

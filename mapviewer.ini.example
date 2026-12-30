@@ -1,0 +1,35 @@
+; 离线瓦片地图查看器 配置文件示例
+; 使用方法：复制为 mapviewer.ini，与 exe 放在同一目录（例如 ISO 根目录）。
+; 相对路径均相对于 exe 所在目录解析；支持 UTF-8 编码。
+; 注意：实际配置里可能包含真实地图路径/坐标，请不要提交到公开仓库。
+
+[General]
+; 启动后是否自动加载下面的地图与边界（1=是，0=否）
+AutoLoad=1
+; WGS84 -> GCJ-02 坐标纠偏（高德/MapABC 等国内瓦片建议 1；WGS84 瓦片设 0）
+GcjFix=1
+; 显示边界线
+ShowBoundaries=1
+; 其它显示选项
+ShowLabels=1
+AlwaysLabels=1
+ShowLines=1
+ShowGrid=0
+AutoSwitch=1
+Tms=0
+DarkBackground=1
+; 距离单位：0 公制自动(m/km)  1 固定公里  2 海里
+MeasureUnit=0
+; 初始级别：auto（最小可用级别）/ min / max / 具体数字（如 12）
+Level=auto
+
+[Layers]
+; 每行一个瓦片文件夹，按序号顺序叠加（序号越大越靠上）
+; 道路图目录结构：z/x/y.png
+1=data/roadmap
+; 混合图目录结构：<目录>/satellite/z/x/y.jpg + <目录>/overlay/z/x/y.png
+2=data/mapabc
+
+[Boundaries]
+; 每行一个边界 KML/GPX 文件
+1=data/boundaries.kml
